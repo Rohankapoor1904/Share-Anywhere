@@ -1,13 +1,19 @@
 package com.rohan.localshare.storage
 
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -116,6 +122,128 @@ class StorageModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
     /**
      * Open a remote media URL in the device's native player/browser.
      */
+    private fun resolveMimeType(file: File, explicitMime: String?): String {
+        if (!explicitMime.isNullOrBlank() && explicitMime != "application/octet-stream") {
+            return explicitMime
+        }
+        return when (val ext = file.extension.lowercase()) {
+            "apk", "xapk", "apkm", "apks" -> "application/vnd.android.package-archive"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heic"
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "3gp" -> "video/3gpp"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "wav" -> "audio/wav"
+            "ogg", "opus" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "aac" -> "audio/aac"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "txt", "md", "log", "json", "csv", "xml" -> "text/plain"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        }
+    }
+
+    @ReactMethod
+    fun openLocalFile(filePath: String, mimeType: String?, showChooser: Boolean, promise: Promise) {
+        try {
+            val cleanPath = filePath.removePrefix("file://")
+            val file = File(cleanPath)
+            if (!file.exists()) {
+                promise.reject("ERR_FILE_NOT_FOUND", "File does not exist: $cleanPath")
+                return
+            }
+            val resolvedMime = resolveMimeType(file, mimeType)
+            val uri = FileProvider.getUriForFile(
+                reactApplicationContext,
+                "${reactApplicationContext.packageName}.fileprovider",
+                file
+            )
+            val baseIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, resolvedMime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                if (showChooser) {
+                    val chooser = Intent.createChooser(baseIntent, "Open with").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    reactApplicationContext.startActivity(chooser)
+                } else {
+                    reactApplicationContext.startActivity(baseIntent)
+                }
+                promise.resolve("opened")
+            } catch (_: ActivityNotFoundException) {
+                val wildcardIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    val chooser = Intent.createChooser(wildcardIntent, "Open with").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    reactApplicationContext.startActivity(chooser)
+                    promise.resolve("opened")
+                } catch (_: ActivityNotFoundException) {
+                    openFolderInternal(file)
+                    promise.resolve("folder")
+                }
+            }
+        } catch (e: Exception) {
+            promise.reject("ERR_OPEN_FILE", e.localizedMessage ?: "Could not open file", e)
+        }
+    }
+
+    private fun openFolderInternal(target: File) {
+        val dir = if (target.isDirectory) target else (target.parentFile ?: target)
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath.replace('\\', '/').trimEnd('/')
+        val dirAbs = dir.absolutePath.replace('\\', '/')
+        if (dirAbs.startsWith(extRoot)) {
+            val rel = dirAbs.removePrefix(extRoot).trimStart('/')
+            val encodedRel = Uri.encode(rel)
+            val docUri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3A$encodedRel")
+            val docIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(docUri, "vnd.android.document/directory")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                reactApplicationContext.startActivity(docIntent)
+                return
+            } catch (_: Exception) {
+                // Fallback to Downloads UI below
+            }
+        }
+        val downloadsIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        reactApplicationContext.startActivity(downloadsIntent)
+    }
+
+    @ReactMethod
+    fun openContainingFolder(filePath: String, promise: Promise) {
+        try {
+            val cleanPath = filePath.removePrefix("file://")
+            val target = File(cleanPath)
+            openFolderInternal(target)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_OPEN_FOLDER", e.localizedMessage ?: "Could not open folder", e)
+        }
+    }
+
     @ReactMethod
     fun openRemoteStreamUrl(url: String, mimeType: String, promise: Promise) {
         try {
@@ -286,6 +414,30 @@ class StorageModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                 promise.reject("ERR_LIST_RECEIVED_FILES", e.localizedMessage, e)
             }
         }.start()
+    }
+
+    @ReactMethod
+    fun getBackCameraId(promise: Promise) {
+        try {
+            val manager = reactApplicationContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            if (manager == null) {
+                promise.resolve(null)
+                return
+            }
+            val ids = manager.cameraIdList
+            var backId: String? = null
+            for (id in ids) {
+                val chars = manager.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    backId = id
+                    break
+                }
+            }
+            promise.resolve(backId ?: ids.firstOrNull())
+        } catch (e: Exception) {
+            promise.resolve(null)
+        }
     }
 
     @ReactMethod

@@ -73,5 +73,56 @@ describe('LocalShareNode Facade Unit Tests (§8, §10, §12.1)', () => {
     expect(peerLostEmitted).toBe(true);
     expect(node.getPeers().length).toBe(0);
   });
+
+  test('setDisplayName sanitizes, updates selfDevice, and emits SELF_DEVICE_UPDATED', async () => {
+    let emitted = null;
+    node.events.on('SELF_DEVICE_UPDATED', (dev) => { emitted = dev; });
+    const updated = await node.setDisplayName('  Rohan Pixel 9!  ');
+    expect(updated).toBe('Rohan Pixel 9');
+    expect(node.getSelfDevice().displayName).toBe('Rohan Pixel 9');
+    expect(emitted.displayName).toBe('Rohan Pixel 9');
+  });
+
+  test('deduplicates same device across manual, LocalSend, LocalShare, and BLE channels', () => {
+    node.addManualPeer('192.168.1.44', 53318, '');
+    expect(node.getPeers().length).toBe(1);
+
+    // LocalShare discovery on the same IP replaces the synthetic manual entry
+    node._handlePeerSighting({
+      deviceId: 'pc-abc123',
+      displayName: 'Workstation (PC)',
+      address: '192.168.1.44',
+      port: 53318,
+      fingerprint: 'FP-WORKSTATION',
+      platform: 'desktop',
+      discoveryChannel: 'mdns'
+    });
+    expect(node.getPeers().length).toBe(1);
+    expect(node.getPeers()[0].deviceId).toBe('pc-abc123');
+
+    // LocalSend on same IP/fingerprint must not create a duplicate or downgrade
+    node._handlePeerSighting({
+      deviceId: 'FP-WORKSTATION',
+      displayName: 'Workstation (PC)',
+      address: '192.168.1.44',
+      port: 53317,
+      fingerprint: 'FP-WORKSTATION',
+      platform: 'localsend',
+      discoveryChannel: 'subnet'
+    });
+    expect(node.getPeers().length).toBe(1);
+    expect(node.getPeers()[0].platform).toBe('desktop');
+
+    // BLE sighting with MAC address must not create a duplicate or overwrite IP
+    node._handlePeerSighting({
+      deviceId: 'pc-abc123',
+      displayName: 'BLE Device',
+      address: 'AA:BB:CC:DD:EE:FF',
+      platform: 'ble',
+      discoveryChannel: 'ble'
+    });
+    expect(node.getPeers().length).toBe(1);
+    expect(node.getPeers()[0].address).toBe('192.168.1.44');
+  });
 });
 

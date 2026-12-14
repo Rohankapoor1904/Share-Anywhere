@@ -1253,3 +1253,135 @@ This file tracks every modification made across the codebase, recording exact ta
 - `.\build_pc.ps1`: Passed all 5 stages; packaged `dist\LocalShare-win32-x64\LocalShare.exe` (168.84 MB) and passed live engine smoke test.
 - `.\build_release.ps1`: Anti-Fake audit clean; built all 4 release APKs (`arm64-v8a` 33.47 MB, `armeabi-v7a` 31.85 MB, `universal` 83.56 MB, `x86_64` 35.17 MB).
 - `BLOCKED.md` and `BRAIN.md` synced. Only real multi-device hardware testing remains open in `BLOCKED.md`.
+
+---
+
+## [Bugfix] PC Remote Gallery Partial File Listing & Identical Category Tabs
+- **Date**: 2026-12-13
+- **Trigger**: User reported that opening the PC app only showed a few files from the connected phone, and all category tabs (`Images`, `Videos`, `Documents`, `Archives`, `APKs`, `WhatsApp`, etc.) showed the exact same files and counts.
+
+### Root Causes
+1. **Stripped Query Strings (`desktop/engine/desktop-node.js`)**: `httpGetFast()` built the HTTP request with `path: u.pathname` and dropped `u.search`. Every proxy call to `/v1/fs/categories?type=...&limit=...&offset=...` and `/v1/fs/search?q=...` hit Android without query parameters, so `TransferServerModule.kt` defaulted every tab to `type="photos"` and `limit=60`.
+2. **Pre-Sort 120-Item Walk Cap & Narrow Folder List (`TransferServerModule.kt`)**: `queryMediaCategories()` stopped directory traversal at `results.size >= 120` before sorting by `lastModified`, searched only 1–2 directories per category, ignored `MediaStore`, and `queryCategoryCounts()` repeated that capped walk 9 times.
+3. **Missing Android 13+ Media & All-Files Prompts (`src/utils/permissions.js`, `DevicesScreen.js`, `PermissionsScreen.js`)**: `requestDiscoveryPermissions()` requested `READ_MEDIA_IMAGES` without `READ_MEDIA_VIDEO` or `READ_MEDIA_AUDIO`, and `DevicesScreen` never surfaced `All files access` (`MANAGE_EXTERNAL_STORAGE`), leaving non-media files (Documents, APKs, Archives, WhatsApp) hidden under Android 11+ Scoped Storage.
+4. **PC UI Pagination, Tab Race, Search ID & Folder Navigation (`desktop/public/app.js`, `index.html`, `style.css`)**: Hardcoded `limit=120` with no pagination ("Load more"), no stale-request guard across fast tab switches, search wrote into nonexistent `#op-date-gallery` instead of `#op-gallery-container`, and "All files" mode opened folders in Lightbox instead of navigating into them.
+
+### Fixes Applied
+1. `desktop/engine/desktop-node.js`: Changed `httpGetFast()` `path` to `` `${u.pathname}${u.search}` ``, URI-encoded `/api/remote-categories` query params, defaulted `limit` to `200`, and raised `/api/remote-categories`, `/api/remote-category-counts`, and `/api/remote-search` timeouts from `3000` ms to `10000` ms.
+2. `android/app/src/main/java/com/rohan/localshare/transfer/MediaCategoryClassifier.kt` (new) & `TransferServerModule.kt`: Added MediaStore + full/public storage hybrid indexing with deduplication by path, `.nomedia` awareness for media galleries, WhatsApp Business + Bluetooth paths, single-pass `queryCategoryCounts()` without the 120 cap, expanded `searchFsFiles()` (up to 200 matches), and `hasAllFilesAccess` flag in category responses.
+3. `src/utils/permissions.js`, `src/screens/PermissionsScreen.js`, `src/screens/DevicesScreen.js`: Added `READ_MEDIA_VIDEO` and `READ_MEDIA_AUDIO` requests on Android 13+, wired `requestAllFilesAccess()` into `PermissionsScreen` storage button, and added a live `AppState`-aware "Allow all files access" banner on `DevicesScreen`.
+4. `desktop/public/app.js`, `desktop/public/index.html`, `desktop/public/style.css`: Added `200`-item pagination with `"Load more"` button (`categoryTotal`, `categoryOffset`), request-sequence guard (`categoryRequestSeq`), `#op-access-notice` banner when phone lacks all-files access, `#op-gallery-container` target fix in global search, and folder navigation (`isDirectory` + `parentPath`) in `"All files"` view.
+5. `test/integration/controlApi.integration.test.js` & `android/app/src/test/java/com/rohan/localshare/MediaCategoryClassifierTest.kt`: Added integration test verifying query-string forwarding across all categories/counts/search and 5 JUnit tests for `MediaCategoryClassifier`.
+
+### Verification Evidence
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm run type-check`: 0 errors.
+- `npm test`: 21/21 suites, 164/164 tests passing.
+- `npm run test:integration`: 9/9 suites, 64/64 tests passing.
+- `.\android\gradlew.bat -p android :app:testDebugUnitTest`: 17/17 JUnit tests passing (`BootstrapCryptoTest` 7/7, `ChunkEngineTest` 2/2, `EphemeralCertModuleTest` 1/1, `MediaCategoryClassifierTest` 5/5, `PinModuleTest` 2/2).
+
+---
+
+## [Bugfix] Phone QR Scanner Camera Unavailable & Missing Camera Permission Prompt
+- **Date**: 2026-12-13
+- **Trigger**: User reported that tapping "Scan QR code" on the phone showed "Camera isn't available" and never prompted for camera permission.
+
+### Root Causes
+1. **No Camera Permission Request (`src/screens/DevicesScreen.js`)**: `DevicesScreen` never called `PermissionsAndroid.request(CAMERA)` or VisionCamera's `useCameraPermission().requestPermission()` when opening the QR scanner, nor did it show an "Enable camera" or "Open Settings" action.
+2. **VisionCamera `useCameraDevice` Race (`CameraDevicesManager.kt` vs `DevicesScreen.js`)**: `react-native-vision-camera`'s `CameraDevicesManager` initializes `ProcessCameraProvider` + `ExtensionsManager` asynchronously without re-emitting `CameraDevicesChanged` after initialization completes, leaving `useCameraDevice('back')` as `undefined` on affected phones.
+
+### Fixes Applied
+1. `android/app/src/main/java/com/rohan/localshare/storage/StorageModule.kt` & `src/native/NativeBridge.js`: Added `getBackCameraId()` using Android `CameraManager` (`LENS_FACING_BACK`) as a deterministic fallback when VisionCamera's initial device list is empty.
+2. `src/screens/DevicesScreen.js`: Added `openScanner(promptForCamera)` to automatically request `CAMERA` permission when tapping "Scan QR code", added `AppState` resume refresh + `Linking.openSettings()` when permanently denied, added `Enable camera` / `Open Settings` / `Try again` buttons inside the scanner modal, and wired `onError` on `<CameraComponent>`.
+
+### Verification Evidence
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm run type-check`: 0 errors.
+- `npm test`: 21/21 suites, 164/164 tests passing.
+- `npm run test:integration`: 9/9 suites, 64/64 tests passing.
+- `.\android\gradlew.bat -p android :app:testDebugUnitTest`: 17/17 JUnit tests passing.
+- `build_release.ps1`: Rebuilt Android release APKs cleanly.
+
+---
+
+## [Feature & Bugfix] Windows Installer Package, Multi-Select, Incremental Delete, Mobile PC Explorer, Activity Previews, FileProvider Open/APK Folder & Keep-Alive Background Mode
+- **Date**: 2026-12-13
+- **Trigger**: User requested a distributable PC install package plus fixes/enhancements across PC gallery selection/deletion, mobile view of PC folders/data, activity transfer previews, opening shared APKs and media on mobile, and PC Keep-Alive + Run-in-Background tray behavior.
+
+### Fixes & Features Implemented
+1. **Windows Standalone Setup Installer (`scripts/build_installer.js`, `package.json`, `build_pc.ps1`)**:
+   - Added `scripts/build_installer.js` using `.NET Framework` `csc.exe` (`System.IO.Compression`, WinForms GUI) to package `dist\LocalShare-win32-x64` into a single-file installer `dist\LocalShare-Setup-1.2.84.exe` (103.71 MB). Installs to `%LOCALAPPDATA%\Programs\LocalShare`, creates Desktop + Start Menu shortcuts, and registers a Windows Apps & Features Uninstall entry (`--uninstall`).
+   - Added `"desktop:installer"` script to `package.json` and integrated installer creation into Stage `[4/5]` of `build_pc.ps1`.
+2. **PC Ctrl/Shift+Click Multi-Select (`desktop/public/app.js`, `desktop/public/style.css`)**:
+   - Clicking a `.op-file-card` with `Ctrl`/`Meta` toggles item selection (`toggleFileSelection`) instead of opening Lightbox; `Shift+Click` selects ranges using `lastClickedCardIndex`. Added `user-select: none` on `.op-file-card`.
+3. **PC Delete Without Full Reload (`desktop/public/app.js`)**:
+   - Made `remoteFsAction()` return a boolean indicating request success, added `removeDeletedPathsFromUI(paths)`, and updated quick delete, batch delete, and Lightbox delete to remove DOM cards, update date-section/category/sidebar counts, and reset empty states in place without re-fetching `loadCategory(activeCategory)`.
+4. **Mobile PC Folders & Drives Visibility (`nodejs-assets/nodejs-project/fs-service.js`, `desktop/engine/desktop-node.js`, `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`, `src/engine/remoteFs.js`, `src/screens/RemoteExplorerScreen.js`)**:
+   - Updated `getPrimaryLocalIp()` in `desktop/engine/desktop-node.js` to deprioritize virtual adapters (`vEthernet`, `WSL`, `Hyper-V`, `Docker`, etc.) and prefer LAN/Wi-Fi addresses; updated `/v1/live/connect` in `TransferServerModule.kt` to prefer the peer socket IP when non-loopback.
+   - Updated `fs-service.js` to support `exposeDrives` `__ROOT__` virtual root listing, Windows OneDrive quick-folder fallbacks, and skip protected Windows root entries (`$RECYCLE.BIN`, `System Volume Information`, etc.).
+   - Updated `RemoteFsClient` `peerKeys(peer)` (`ip:<address>` fallback) and `RemoteExplorerScreen.js` (added `archives` and `apks` categories, `__ROOT__` loading without re-fetch loops, and preview on file tap).
+5. **Activity Transfer Previews (Mobile & PC) (`desktop/engine/desktop-node.js`, `desktop/public/app.js`, `desktop/public/style.css`, `src/engine/receiveController.js`, `src/components/TransferTile.js`, `src/screens/TransfersScreen.js`)**:
+   - Recorded `savedPath` / `localPath` on PC/mobile transfers and added local preview serving endpoint `GET /api/received/file?path=...` confined strictly to `storageDir`.
+   - Added thumbnails (`.op-transfer-thumb`) and click-to-preview Lightbox/folder reveal on PC Activity & Received tabs, plus 40x40 image thumbnails and an in-app Preview `Modal` in `TransfersScreen.js` & `TransferTile.js`.
+6. **Android `FileProvider`, APK Folder Open & Media "Open with" Chooser (`android/app/src/main/res/xml/file_paths.xml`, `android/app/src/main/AndroidManifest.xml`, `android/app/src/main/java/com/rohan/localshare/storage/StorageModule.kt`, `src/native/NativeBridge.js`, `src/screens/TransfersScreen.js`, `src/screens/ReceivedScreen.js`, `src/components/TransferTile.js`)**:
+   - Added `REQUEST_INSTALL_PACKAGES` permission, `file_paths.xml`, and `androidx.core.content.FileProvider` (`${applicationId}.fileprovider`).
+   - Added `StorageModule.openLocalFile(filePath, mimeType, showChooser)` using `FileProvider` `content://` URIs + `Intent.createChooser` (with `*/*` fallback then folder fallback) and `StorageModule.openContainingFolder(filePath)` via `DocumentsContract` / `ACTION_VIEW_DOWNLOADS`, replacing broken `Linking.openURL('file://...')` calls.
+   - APKs default to opening their containing folder (`Open folder`) with an explicit `Install / Open with` button in the preview modal; media files show Android's "Open with…" chooser plus `Open folder`.
+7. **PC Settings: Keep-Alive & Run in Background Tray (`desktop/public/index.html`, `desktop/public/app.js`, `desktop/main.js`, `desktop/engine/desktop-node.js`, `src/engine/LocalShareNode.js`)**:
+   - Added "Connection & Background" toggles (`chk-keep-alive`, `chk-run-in-background`) backed by `GET /api/settings`, `POST /api/settings`, and persisted `keepAlive` / `runInBackground` state in `DesktopEngine`.
+   - Added 10s transient-safe keep-alive pinging/reconnection on PC and non-destructive heartbeat + `AppState` `'active'` resume ping in `LocalShareNode.js`.
+   - Added Windows System Tray (`Tray` PNG generator + menu: Open / Status / Quit) in `desktop/main.js`; closing the PC window hides to tray while keeping connections alive when `runInBackground` is enabled.
+
+### Verification Evidence
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm run type-check`: 0 errors.
+- `npm test`: 21/21 suites, 165/165 tests passing.
+- `npm run test:integration`: 9/9 suites, 66/66 tests passing.
+- `.\android\gradlew.bat -p android :app:testDebugUnitTest`: 17/17 JUnit tests passing.
+- `build_pc.ps1`: Verified `dist\LocalShare-win32-x64\LocalShare.exe` (168.84 MB), `dist\LocalShare-Setup-1.2.84.exe` (103.71 MB), and live `DesktopEngine` smoke check.
+- `build_release.ps1`: Anti-Fake audit clean; lint, typecheck, and Jest tests passed; `assembleRelease` succeeded (`app-arm64-v8a-release.apk` 33.48 MB, `app-universal-release.apk` 83.57 MB).
+
+---
+
+## [Fix] Custom Share Anywhere PC App Icon (EXE, Installer, Shortcuts, Window & Tray)
+- **Date**: 2026-12-13
+- **Trigger**: User reported the installed PC Desktop shortcut displayed the default Electron/React atom icon instead of the Share Anywhere icon.
+
+### Changes Implemented
+1. `scripts/generate_icons.js` (new), `assets/icon.png` (256x256 PNG), `assets/icon.ico` (16/24/32/48/64 DIB + 256 PNG multi-resolution Windows ICO): Generates the Share Anywhere icon matching Android's `ic_launcher` palette (`#0f172a` rounded squircle, `#38bdf8` up arrow, `#3b82f6` down arrow).
+2. `scripts/build_desktop.js`: Calls `generateIcons()` and passes `icon: icoPath` into `electron-packager` so `LocalShare.exe` embeds the custom Win32 icon.
+3. `desktop/main.js`: Added `resolveAppIcon()` and wired it to `BrowserWindow` (`windowOpts.icon`) and `createTrayImage()` (`Tray`).
+4. `scripts/build_installer.js`: Compiles `LocalShare-Setup-1.2.84.exe` with `/win32icon` and embedded `LocalShareIcon.ico`, sets `SetupForm.Icon`, installs `app.ico` alongside `LocalShare.exe`, assigns Desktop/Start Menu shortcut `IconLocation` to `app.ico,0`, and calls `SHChangeNotify(0x08000000)` to flush Windows Explorer's icon cache immediately.
+
+### Verification Evidence
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm run type-check`: 0 errors.
+- `build_pc.ps1`: Passed (21/21 Jest unit suites / 165 tests, `LocalShare.exe` 168.84 MB, `LocalShare-Setup-1.2.84.exe` 103.77 MB, live engine smoke check).
+- Verified Win32 `Icon.ExtractAssociatedIcon` on both `dist\LocalShare-win32-x64\LocalShare.exe` and `dist\LocalShare-Setup-1.2.84.exe` (`32x32 center=(27,53,98) edge=(23,35,59)`).
+
+---
+
+## [Fix & Optimization] PC Disconnect Option, Device Deduplication, Custom Device Renaming, and Wi-Fi / Bluetooth Transfer Speed Optimizations
+- **Date**: 2026-12-14
+- **Trigger**: User reported missing Disconnect option in PC app, duplicate entries for the same device, inability to rename their device, and slow transfer speeds over Wi-Fi and Bluetooth/Nearby.
+
+### Changes Implemented
+1. **PC App Disconnect Controls (`desktop/public/index.html`, `desktop/public/app.js`, `desktop/public/style.css`, `desktop/engine/desktop-node.js`, `desktop/main.js`)**:
+   - Added visible Disconnect buttons in the connected device sidebar (`#btn-sidebar-disconnect`), Files header (`#btn-canvas-disconnect`), Clipboard header (`#btn-clipboard-disconnect`), and system tray context menu (`Disconnect`), all invoking `disconnectLivePeer()` / `engine.disconnectLivePeer()` with toast feedback and offline hotspot Wi-Fi restoration.
+2. **Cross-Channel Device Deduplication (`desktop/engine/desktop-node.js`, `src/engine/LocalShareNode.js`)**:
+   - PC (`DesktopEngine`): Added `findMatchingPeerKey` and `upsertPeerRecord` to deduplicate peers by `deviceId`, `rawDeviceId`, `fingerprint`, and normalized IP across LocalShare (53318), LocalSend (53317), live connect (`onLiveConnected`), offline hotspot, and manual IP — preventing the same device from appearing twice and preserving LocalShare (53318) over LocalSend (53317).
+   - Mobile (`LocalShareNode`): Deduplicated sightings across mDNS, subnet, manual IP, and LocalSend by `deviceId`, `fingerprint`, and IP; ignored unroutable MAC-only BLE duplicate cards while still refreshing `lastSeen` on matched peers; preferred non-link-local IPv4 over IPv6 `fe80:` addresses; and included `fingerprint` in `connectToPeer` `/v1/live/connect` payload.
+3. **Custom Device Renaming (`desktop/engine/desktop-node.js`, `desktop/public/index.html`, `desktop/public/app.js`, `src/engine/LocalShareNode.js`, `src/engine/providers.js`, `src/screens/SettingsScreen.js`)**:
+   - PC: Added `DesktopEngine.setDisplayName()` persisted to `.localshare-state.json`, exposed via `GET/POST /api/settings` (`displayName`) and `self_updated` SSE event, and added an inline device name editor (`#input-device-name`, `#btn-save-device-name`) in PC Settings + quick edit shortcut (`#btn-edit-profile-name`) in the sidebar profile card.
+   - Mobile: Added `LocalShareNode.setDisplayName()` persisted to `@localshare:device_identity` (refreshing `NativeBridge.updateDeviceInfo` and active mDNS registration), exposed via `useLocalShare().setDisplayName`, and added a "Device Identity" rename card in `SettingsScreen.js`.
+4. **Wi-Fi & Bluetooth/Nearby Transfer Speed Optimizations**:
+   - **PC & Node Gateways (`desktop/main.js`, `desktop/engine/desktop-node.js`, `nodejs-assets/nodejs-project/transfer-gateway.js`, `nodejs-assets/nodejs-project/localsend-gateway.js`)**: Raised `UV_THREADPOOL_SIZE=16`, enabled `socket.setNoDelay(true)` + `setKeepAlive(true, 10000)` on server connections and outgoing HTTP requests, bumped `httpAgent.maxSockets` to 16, increased `highWaterMark` to 1–2 MB on HTTP requests and file read/write streams, and throttled `pullRemoteFile` SSE updates to 150ms.
+   - **Android Wi-Fi & Hotspot (`TransferServerModule.kt`, `TransferClientModule.kt`, `LocalHotspot.kt`, `sendController.js`, `NativeBridge.js`)**: Configured `ServerSocket.receiveBufferSize = 1MB` before `bind()` for RFC 1323 TCP window scaling, wrapped client socket input in a single 256 KB `BufferedInputStream`, replaced unbuffered per-packet `RandomAccessFile` writes in `/v1/stream` with 512 KB buffered writes (`BufferedOutputStream` / staged buffer), added `HighThroughputSocketFactory` (`tcpNoDelay = true`, 512 KB send/receive buffers) on `OkHttpClient`, added ref-counted `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)` during active transfers and `LocalOnlyHotspot` sessions, and added native `uploadFilePost` streaming for LocalSend v2 uploads.
+   - **Android Nearby / Bluetooth (`NearbyModule.kt`, `NativeEvents.js`, `NearbyTransport.js`, `nearbyController.js`)**: Implemented `onBandwidthChanged` (`NearbyBandwidthChanged` event) in `NearbyModule.kt` and `NearbyController._onBandwidthChanged`, disabled low-power mode on Nearby `AdvertisingOptions`/`DiscoveryOptions`/`ConnectionOptions`, added `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)` during active Nearby payload transfers, buffered `saveReceivedFile` with 512 KB `BufferedOutputStream`, and waited up to 2.5s for Nearby's Bluetooth-to-Wi-Fi Direct `HIGH` bandwidth upgrade before sending files > 256 KB.
+
+### Verification Evidence
+- `npm run type-check`: 0 errors.
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm test`: 21/21 suites, 170/170 tests passing.
+- `npm run test:integration`: 9/9 suites, 67/67 tests passing.
+- `.\android\gradlew.bat -p android :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (`:app:compileDebugKotlin`, `:app:testDebugUnitTest`).

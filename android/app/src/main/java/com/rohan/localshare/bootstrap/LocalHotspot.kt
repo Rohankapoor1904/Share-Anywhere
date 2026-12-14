@@ -29,6 +29,33 @@ class LocalHotspot(context: Context) {
     @Volatile private var reservation: AutoCloseable? = null
     @Volatile private var current: Credentials? = null
     @Volatile private var starting = false
+    private val wifiLock: WifiManager.WifiLock? by lazy {
+        try {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "LocalShare:HotspotLock").apply {
+                setReferenceCounted(false)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            wifiLock?.let { if (!it.isHeld) it.acquire() }
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {}
+    }
 
     fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 
@@ -63,6 +90,7 @@ class LocalHotspot(context: Context) {
         reservation = null
         current = null
         starting = false
+        releaseWifiLock()
         if (res != null) {
             try {
                 res.close()
@@ -102,6 +130,7 @@ class LocalHotspot(context: Context) {
                         } else {
                             val creds = Credentials(config.first, config.second, config.third, ip)
                             current = creds
+                            acquireWifiLock()
                             onReady(creds)
                         }
                     }
@@ -113,6 +142,7 @@ class LocalHotspot(context: Context) {
                 reservation = null
                 current = null
                 starting = false
+                releaseWifiLock()
                 if (wasActive) onStopped("The phone's hotspot was turned off")
             }
 

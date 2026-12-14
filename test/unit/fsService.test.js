@@ -145,4 +145,11 @@ describe('PC Filesystem Service (real disk I/O)', () => {
     const unfiltered = fsService.listCategory('photos', 50, 0, root);
     expect(unfiltered.entries.map((e) => e.name)).toContain('from-phone.jpg');
   });
+
+  test('listDirectory with exposeDrives returns __ROOT__ virtual view for empty path', () => {
+    const res = fsService.listDirectory(root, '', { allowedRoots: [root], exposeDrives: true });
+    expect(res.currentPath).toBe('__ROOT__');
+    expect(Array.isArray(res.entries)).toBe(true);
+    expect(res.entries.length).toBeGreaterThan(0);
+  });
 });

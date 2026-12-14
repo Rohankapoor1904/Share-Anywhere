@@ -55,6 +55,7 @@ const upsertTransfer = (prev, incoming, forcedStatus) => {
  * @property {(pin: string) => void} respondPinChallenge
  * @property {() => void} dismissPinChallenge
  * @property {(newSettings: object) => void} updateSettings
+ * @property {(name: string) => Promise<string>} setDisplayName
  * @property {(ip: string, port: number, fingerprint: string) => void} addManualPeer
  * @property {(peer: object) => Promise<any>} connectToPeer
  * @property {() => Promise<void>} disconnectLive
@@ -329,6 +330,15 @@ export function LocalShareProvider({ children, nodeInstance }) {
     }
   }, [nodeInstance]);
 
+  const setDisplayName = useCallback(async (name) => {
+    if (nodeInstance && typeof nodeInstance.setDisplayName === 'function') {
+      const updated = await nodeInstance.setDisplayName(name);
+      setSelfDevice({ ...nodeInstance.getSelfDevice() });
+      return updated;
+    }
+    return name;
+  }, [nodeInstance]);
+
   const addManualPeer = useCallback((ip, port, fingerprint) => {
     if (nodeInstance) {
       nodeInstance.addManualPeer(ip, port, fingerprint);
@@ -432,6 +442,7 @@ export function LocalShareProvider({ children, nodeInstance }) {
     respondPinChallenge,
     dismissPinChallenge,
     updateSettings,
+    setDisplayName,
     addManualPeer,
     connectToPeer,
     disconnectLive,
@@ -482,6 +493,7 @@ export function useLocalShare() {
       respondPinChallenge: () => {},
       dismissPinChallenge: () => {},
       updateSettings: () => {},
+      setDisplayName: async (n) => n,
       addManualPeer: () => {},
       connectToPeer: async () => {},
       disconnectLive: async () => {},

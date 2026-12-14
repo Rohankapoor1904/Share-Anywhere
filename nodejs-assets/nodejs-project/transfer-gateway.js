@@ -16,7 +16,8 @@ const {
 const TOKEN_HEADER = 'x-localshare-token';
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
 // Bigger write buffer so the socket is paused less often under fast senders.
-const WRITE_BUFFER_BYTES = 1024 * 1024;
+const WRITE_BUFFER_BYTES = 2 * 1024 * 1024;
+const READ_STREAM_BYTES = 1024 * 1024;
 const MAX_PAIRING_FAILURES = 5;
 const PAIRING_LOCKOUT_MS = 5 * 60 * 1000;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -239,6 +240,10 @@ class TransferGateway {
       } else {
         this.server = http.createServer({ requestTimeout: 0 }, handler);
       }
+      this.server.on('connection', (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 10000);
+      });
 
       this.server.on('error', (err) => {
         if (err.code === 'EADDRINUSE' && this.port === protocol.kDefaultPort) {
@@ -988,7 +993,7 @@ class TransferGateway {
             'Accept-Ranges': 'bytes',
             'Content-Disposition': `attachment; filename="${fileName}"`
           });
-          this.pipeFile(fs.createReadStream(target, { start, end }), res);
+          this.pipeFile(fs.createReadStream(target, { start, end, highWaterMark: READ_STREAM_BYTES }), res);
           return;
         }
 
@@ -998,7 +1003,7 @@ class TransferGateway {
           'Accept-Ranges': 'bytes',
           'Content-Disposition': `attachment; filename="${fileName}"`
         });
-        this.pipeFile(fs.createReadStream(target), res);
+        this.pipeFile(fs.createReadStream(target, { highWaterMark: READ_STREAM_BYTES }), res);
         return;
       }
 
@@ -1251,7 +1256,7 @@ class TransferGateway {
         'Content-Range': `bytes ${start}-${end}/${total}`,
         'Accept-Ranges': 'bytes'
       });
-      this.pipeFile(fs.createReadStream(target, { start, end }), res);
+      this.pipeFile(fs.createReadStream(target, { start, end, highWaterMark: READ_STREAM_BYTES }), res);
       return;
     }
 
@@ -1260,7 +1265,7 @@ class TransferGateway {
       'Content-Length': total,
       'Accept-Ranges': 'bytes'
     });
-    this.pipeFile(fs.createReadStream(target), res);
+    this.pipeFile(fs.createReadStream(target, { highWaterMark: READ_STREAM_BYTES }), res);
   }
 
   readJsonBody(req) {

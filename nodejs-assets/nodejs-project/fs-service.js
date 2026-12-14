@@ -187,38 +187,54 @@ function getDriveRoots() {
   return getAvailableDrives().map((drive) => drive.path);
 }
 
+const SKIP_DIR_ENTRIES = new Set([
+  '$RECYCLE.BIN',
+  'System Volume Information',
+  'Recovery',
+  'pagefile.sys',
+  'hiberfil.sys',
+  'swapfile.sys',
+  'DumpStack.log.tmp'
+]);
+
 /**
  * Get well-known user directories (Desktop, Downloads, Documents, etc.).
  * @returns {Array<object>}
  */
 function getQuickFolders() {
   const home = os.homedir();
-  const list = [
-    { name: 'Desktop', path: path.join(home, 'Desktop') },
-    { name: 'Downloads', path: path.join(home, 'Downloads') },
-    { name: 'Documents', path: path.join(home, 'Documents') },
-    { name: 'Pictures', path: path.join(home, 'Pictures') },
-    { name: 'Videos', path: path.join(home, 'Videos') },
-    { name: 'LocalShare', path: path.join(home, 'Downloads', 'LocalShare') }
+  const candidates = [
+    { name: 'Desktop', paths: [path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')] },
+    { name: 'Downloads', paths: [path.join(home, 'Downloads')] },
+    { name: 'Documents', paths: [path.join(home, 'Documents'), path.join(home, 'OneDrive', 'Documents')] },
+    { name: 'Pictures', paths: [path.join(home, 'Pictures'), path.join(home, 'OneDrive', 'Pictures')] },
+    { name: 'Videos', paths: [path.join(home, 'Videos'), path.join(home, 'OneDrive', 'Videos')] },
+    { name: 'LocalShare', paths: [path.join(home, 'Downloads', 'LocalShare')] }
   ];
   const folders = [];
-  for (const item of list) {
-    try {
-      if (fs.existsSync(item.path)) {
-        const stat = fs.statSync(item.path);
-        if (stat.isDirectory()) {
-          folders.push({
-            name: item.name,
-            path: item.path,
-            isDirectory: true,
-            size: 0,
-            lastModified: stat.mtimeMs,
-            mimeType: 'inode/directory'
-          });
+  const seen = new Set();
+  for (const item of candidates) {
+    for (const candidatePath of item.paths) {
+      if (seen.has(candidatePath)) continue;
+      try {
+        if (fs.existsSync(candidatePath)) {
+          const stat = fs.statSync(candidatePath);
+          if (stat.isDirectory()) {
+            seen.add(candidatePath);
+            folders.push({
+              name: item.name,
+              path: candidatePath,
+              isDirectory: true,
+              size: 0,
+              lastModified: stat.mtimeMs,
+              mimeType: 'inode/directory'
+            });
+            break;
+          }
         }
+      } catch (err) {
+        logIgnored(`stat quick folder ${candidatePath}`, err);
       }
-    } catch (err) {
-      logIgnored(`stat quick folder ${item.path}`, err);
     }
   }
   return folders;
@@ -258,7 +274,10 @@ function listDirectory(rootDir, requestedPath, options = {}) {
   const exposeDrives = !restricted || options.exposeDrives === true;
   let requested = requestedPath;
 
-  const wantsVirtualRoot = requested === '__ROOT__' || requested === 'ROOT' || (!rootDir && !requested);
+  const wantsVirtualRoot = requested === '__ROOT__' ||
+    requested === 'ROOT' ||
+    (!requested && options.exposeDrives === true) ||
+    (!rootDir && !requested);
   if (wantsVirtualRoot) {
     if (exposeDrives) {
       const drives = getAvailableDrives();
@@ -279,7 +298,7 @@ function listDirectory(rootDir, requestedPath, options = {}) {
     throw new Error('Requested path is not a directory');
   }
 
-  const names = fs.readdirSync(currentPath);
+  const names = fs.readdirSync(currentPath).filter((n) => !SKIP_DIR_ENTRIES.has(n));
   const entries = names.map((name) => {
     const fullPath = path.join(currentPath, name);
     let entryStat = null;
@@ -486,17 +505,25 @@ function listCategory(type = 'photos', limit = 60, offset = 0, rootDir = null, o
   if (type === 'downloads') {
     searchRoots = [path.join(home, 'Downloads'), path.join(home, 'Downloads', 'LocalShare')];
   } else if (type === 'photos' || type === 'images') {
-    searchRoots = [path.join(home, 'Pictures'), path.join(home, 'Downloads'), path.join(home, 'Desktop')];
+    searchRoots = [path.join(home, 'Pictures'), path.join(home, 'OneDrive', 'Pictures'), path.join(home, 'Downloads'), path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')];
   } else if (type === 'videos') {
-    searchRoots = [path.join(home, 'Videos'), path.join(home, 'Downloads'), path.join(home, 'Desktop')];
+    searchRoots = [path.join(home, 'Videos'), path.join(home, 'OneDrive', 'Videos'), path.join(home, 'Downloads'), path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')];
   } else if (type === 'audio') {
     searchRoots = [path.join(home, 'Music'), path.join(home, 'Downloads')];
   } else if (type === 'documents') {
-    searchRoots = [path.join(home, 'Documents'), path.join(home, 'Downloads'), path.join(home, 'Desktop')];
+    searchRoots = [path.join(home, 'Documents'), path.join(home, 'OneDrive', 'Documents'), path.join(home, 'Downloads'), path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')];
   } else if (type === 'archives' || type === 'apks') {
-    searchRoots = [path.join(home, 'Downloads'), path.join(home, 'Desktop')];
+    searchRoots = [path.join(home, 'Downloads'), path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')];
   } else if (type === 'recent') {
-    searchRoots = [path.join(home, 'Downloads'), path.join(home, 'Pictures'), path.join(home, 'Desktop'), path.join(home, 'Documents')];
+    searchRoots = [
+      path.join(home, 'Downloads'),
+      path.join(home, 'Pictures'),
+      path.join(home, 'OneDrive', 'Pictures'),
+      path.join(home, 'Desktop'),
+      path.join(home, 'OneDrive', 'Desktop'),
+      path.join(home, 'Documents'),
+      path.join(home, 'OneDrive', 'Documents')
+    ];
   } else {
     searchRoots = [home];
   }

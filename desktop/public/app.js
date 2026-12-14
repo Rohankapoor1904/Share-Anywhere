@@ -11,6 +11,13 @@
   let selectedFilePaths = new Set();
   let currentLightboxItem = null;
   let heroRemotePath = '';
+  let heroParentPath = null;
+  let categoryTotal = 0;
+  let categoryOffset = 0;
+  let categoryRequestSeq = 0;
+  let isLoadingMore = false;
+  let lastSelectedCardIdx = -1;
+  const CATEGORY_PAGE_SIZE = 200;
 
   // Apply Theme
   document.documentElement.setAttribute('data-theme', currentTheme);
@@ -292,8 +299,26 @@
   // CATEGORIES & DATE-GROUPED GALLERY (O+ CONNECT SIGNATURE)
   // ========================================================
 
+  function updateAccessNotice(hasAllFilesAccess) {
+    const noticeEl = document.getElementById('op-access-notice');
+    const noticeText = document.getElementById('op-access-notice-text');
+    if (!noticeEl || !noticeText) return;
+    if (hasAllFilesAccess === false) {
+      noticeText.textContent = 'Limited file access on phone — open LocalShare on your phone and tap Allow on "All files access" to browse Documents, APKs, Archives, and WhatsApp files.';
+      noticeEl.style.display = 'flex';
+    } else {
+      noticeEl.style.display = 'none';
+    }
+  }
+
   async function loadCategory(cat) {
+    const reqSeq = ++categoryRequestSeq;
     activeCategory = cat;
+    categoryTotal = 0;
+    categoryOffset = 0;
+    isLoadingMore = false;
+    selectedFilePaths.clear();
+    updateBatchActionBar();
     const titleEl = document.getElementById('files-view-title');
     const pathBar = document.getElementById('hero-path-bar');
     const gallery = document.getElementById('op-gallery-container');
@@ -347,16 +372,56 @@
 
     try {
       const typeParam = (cat === 'recent') ? 'recent' : cat;
-      const res = await fetch(`/api/remote-categories?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&type=${typeParam}&limit=120`);
+      const res = await fetch(`/api/remote-categories?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&type=${encodeURIComponent(typeParam)}&limit=${CATEGORY_PAGE_SIZE}&offset=0`);
       const data = await res.json();
+      if (reqSeq !== categoryRequestSeq || activeCategory !== cat) return;
       const entries = data.entries || [];
       galleryItems = entries;
-      renderDateGroupedGallery(entries, peer);
+      categoryTotal = typeof data.total === 'number' ? data.total : entries.length;
+      categoryOffset = entries.length;
+      updateAccessNotice(data.hasAllFilesAccess);
+      renderDateGroupedGallery(galleryItems, peer);
       updateCategoryCounts(peer);
     } catch (err) {
+      if (reqSeq !== categoryRequestSeq || activeCategory !== cat) return;
       if (gallery) {
         gallery.innerHTML = `<div class="op-empty-card"><p style="color: var(--danger);">Failed to load files: ${escapeHtml(err.message)}</p></div>`;
       }
+    }
+  }
+
+  async function loadMoreCategoryFiles(peer) {
+    if (isLoadingMore || !peer || activeCategory === 'all') return;
+    if (galleryItems.length >= categoryTotal) return;
+    isLoadingMore = true;
+    const reqSeq = categoryRequestSeq;
+    const cat = activeCategory;
+    const loadBtn = document.getElementById('btn-load-more-files');
+    if (loadBtn) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = 'Loading…';
+    }
+    try {
+      const typeParam = (cat === 'recent') ? 'recent' : cat;
+      const res = await fetch(`/api/remote-categories?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&type=${encodeURIComponent(typeParam)}&limit=${CATEGORY_PAGE_SIZE}&offset=${categoryOffset}`);
+      const data = await res.json();
+      if (reqSeq !== categoryRequestSeq || activeCategory !== cat) return;
+      const more = data.entries || [];
+      const seen = new Set(galleryItems.map((i) => i.path || i.name));
+      more.forEach((entry) => {
+        const key = entry.path || entry.name;
+        if (!seen.has(key)) {
+          seen.add(key);
+          galleryItems.push(entry);
+        }
+      });
+      categoryOffset += more.length;
+      if (typeof data.total === 'number') categoryTotal = data.total;
+      renderDateGroupedGallery(galleryItems, peer);
+    } catch (err) {
+      showToast(`Failed to load more files: ${err.message}`, 'error');
+    } finally {
+      isLoadingMore = false;
     }
   }
 
@@ -404,11 +469,18 @@
       dateItems.forEach((item) => {
         const itemPath = item.path || item.name;
         const itemName = item.name;
+        const isDir = Boolean(item.isDirectory);
         const itemSize = item.size || 0;
-        const isSelected = selectedFilePaths.has(itemPath);
+        const isSelected = !isDir && selectedFilePaths.has(itemPath);
 
         let previewHtml = '';
-        if (isApk(itemName)) {
+        if (isDir) {
+          previewHtml = `
+            <div class="op-doc-sheet">
+              ${icon('folder', 34, 1.8)}
+            </div>
+          `;
+        } else if (isApk(itemName)) {
           previewHtml = `
             <div class="op-apk-sheet">
               <svg viewBox="0 0 24 24" width="48" height="48" fill="#22c55e">
@@ -442,7 +514,8 @@
         }
 
         html += `
-          <div class="op-file-card ${isSelected ? 'selected' : ''}" data-path="${escapeHtml(itemPath)}" data-name="${escapeHtml(itemName)}" data-size="${escapeHtml(String(itemSize))}">
+          <div class="op-file-card ${isSelected ? 'selected' : ''}" data-path="${escapeHtml(itemPath)}" data-name="${escapeHtml(itemName)}" data-size="${escapeHtml(String(itemSize))}" data-is-dir="${isDir ? '1' : '0'}">
+            ${isDir ? '' : `
             <div class="op-card-select">
               <input type="checkbox" class="op-card-checkbox" data-path="${escapeHtml(itemPath)}" ${isSelected ? 'checked' : ''} />
             </div>
@@ -453,13 +526,13 @@
               <button class="op-quick-btn op-quick-del" title="Delete from Phone" data-path="${escapeHtml(itemPath)}" data-name="${escapeHtml(itemName)}">
                 ${icon('trash', 13, 2)}
               </button>
-            </div>
+            </div>`}
             <div class="op-card-preview">
               ${previewHtml}
             </div>
             <div class="op-card-meta">
               <span class="op-card-filename" title="${escapeHtml(itemName)}">${escapeHtml(itemName)}</span>
-              <span class="op-card-filesize">${formatBytes(itemSize)}</span>
+              <span class="op-card-filesize">${isDir ? 'Folder' : formatBytes(itemSize)}</span>
             </div>
           </div>
         `;
@@ -471,16 +544,66 @@
       `;
     });
 
+    if (activeCategory !== 'all' && categoryTotal > items.length) {
+      const remaining = categoryTotal - items.length;
+      html += `
+        <div class="op-load-more-wrap">
+          <span class="op-load-more-meta">Showing ${items.length} of ${categoryTotal}</span>
+          <button type="button" class="op-btn-secondary op-btn-sm" id="btn-load-more-files">
+            Load more (${remaining} left)
+          </button>
+        </div>
+      `;
+    }
+
     gallery.innerHTML = html;
 
+    const btnLoadMore = document.getElementById('btn-load-more-files');
+    if (btnLoadMore) {
+      btnLoadMore.addEventListener('click', () => loadMoreCategoryFiles(peer));
+    }
+
+    lastSelectedCardIdx = -1;
     // Attach Event Handlers
-    // 1. Card Click -> Lightbox
-    gallery.querySelectorAll('.op-file-card').forEach((card) => {
+    // 1. Card Click -> Ctrl/Shift Multi-Select, Open Folder, or Lightbox
+    const cardNodes = Array.from(gallery.querySelectorAll('.op-file-card'));
+    cardNodes.forEach((card, idx) => {
       card.addEventListener('click', (e) => {
         if (e.target.closest('.op-card-select') || e.target.closest('.op-card-actions')) return;
+        const isDir = card.dataset.isDir === '1';
+
+        if (!isDir && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          const nextSelected = !selectedFilePaths.has(card.dataset.path);
+          setCardSelectionState(card, nextSelected);
+          lastSelectedCardIdx = idx;
+          updateBatchActionBar();
+          return;
+        }
+
+        if (!isDir && e.shiftKey) {
+          e.preventDefault();
+          const anchor = lastSelectedCardIdx >= 0 ? lastSelectedCardIdx : idx;
+          const start = Math.min(anchor, idx);
+          const end = Math.max(anchor, idx);
+          for (let i = start; i <= end; i += 1) {
+            if (cardNodes[i].dataset.isDir !== '1') {
+              setCardSelectionState(cardNodes[i], true);
+            }
+          }
+          lastSelectedCardIdx = idx;
+          updateBatchActionBar();
+          return;
+        }
+
         const path = card.dataset.path;
         const name = card.dataset.name;
         const size = Number(card.dataset.size);
+        if (isDir) {
+          loadRemoteDirectory(path);
+          return;
+        }
+        lastSelectedCardIdx = idx;
         openLightbox({ path, name, size }, peer);
       });
     });
@@ -489,11 +612,11 @@
     gallery.querySelectorAll('.op-card-checkbox').forEach((chk) => {
       chk.addEventListener('click', (e) => {
         e.stopPropagation();
-        const p = chk.dataset.path;
-        if (chk.checked) selectedFilePaths.add(p);
-        else selectedFilePaths.delete(p);
         const card = chk.closest('.op-file-card');
-        if (card) card.classList.toggle('selected', chk.checked);
+        if (card) {
+          setCardSelectionState(card, chk.checked);
+          lastSelectedCardIdx = cardNodes.indexOf(card);
+        }
         updateBatchActionBar();
       });
     });
@@ -526,26 +649,104 @@
       });
     });
 
-    // 5. Delete Quick-button
+    // 5. Delete Quick-button (remove directly in DOM without reloading all items)
     gallery.querySelectorAll('.op-quick-del').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
+        const targetPath = btn.dataset.path;
+        const targetName = btn.dataset.name;
         const confirmed = await showConfirmModal({
           title: 'Delete Remote File',
-          message: `Delete "${btn.dataset.name}" from phone?`,
+          message: `Delete "${targetName}" from phone?`,
           confirmLabel: 'Delete',
           danger: true
         });
         if (confirmed) {
-          remoteFsAction('/api/remote-fs/delete', { path: btn.dataset.path }).then(() => {
-            showToast(`Deleted "${btn.dataset.name}"`, 'info');
-            loadCategory(activeCategory);
-          });
+          const ok = await remoteFsAction('/api/remote-fs/delete', { path: targetPath });
+          if (ok) {
+            showToast(`Deleted "${targetName}"`, 'info');
+            removeDeletedPathsFromUI([targetPath]);
+          }
         }
       });
     });
   }
 
+  function removeDeletedPathsFromUI(pathsToRemove) {
+    const removeSet = new Set(Array.isArray(pathsToRemove) ? pathsToRemove : [pathsToRemove]);
+    if (removeSet.size === 0) return;
+
+    const prevCount = galleryItems.length;
+    galleryItems = galleryItems.filter((item) => !removeSet.has(item.path || item.name));
+    const removedCount = prevCount - galleryItems.length;
+    if (removedCount > 0 && categoryTotal >= removedCount) {
+      categoryTotal -= removedCount;
+    }
+    if (categoryOffset >= removedCount) {
+      categoryOffset -= removedCount;
+    }
+
+    removeSet.forEach((p) => selectedFilePaths.delete(p));
+    updateBatchActionBar();
+
+    const gallery = document.getElementById('op-gallery-container');
+    if (gallery) {
+      gallery.querySelectorAll('.op-file-card').forEach((card) => {
+        if (removeSet.has(card.dataset.path)) {
+          card.remove();
+        }
+      });
+
+      gallery.querySelectorAll('.op-date-section').forEach((section) => {
+        const remainingCards = section.querySelectorAll('.op-file-card').length;
+        if (remainingCards === 0) {
+          section.remove();
+        } else {
+          const countEl = section.querySelector('.op-date-count');
+          if (countEl) countEl.textContent = String(remainingCards);
+        }
+      });
+
+      const metaEl = gallery.querySelector('.op-load-more-meta');
+      const loadBtn = document.getElementById('btn-load-more-files');
+      if (metaEl && loadBtn) {
+        const remaining = Math.max(0, categoryTotal - galleryItems.length);
+        if (remaining > 0) {
+          metaEl.textContent = `Showing ${galleryItems.length} of ${categoryTotal}`;
+          loadBtn.textContent = `Load more (${remaining} left)`;
+        } else {
+          const wrap = gallery.querySelector('.op-load-more-wrap');
+          if (wrap) wrap.remove();
+        }
+      }
+
+      if (gallery.querySelectorAll('.op-file-card').length === 0) {
+        if (activeCategory !== 'all' && categoryTotal > 0) {
+          loadCategory(activeCategory);
+        } else {
+          gallery.innerHTML = `
+            <div class="op-empty-card">
+              ${icon('folder', 40, 1.8)}
+              <h3>Nothing here</h3>
+              <p>Your phone has no files of this type.</p>
+            </div>
+          `;
+        }
+      }
+    }
+
+    const peer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
+    if (peer) updateCategoryCounts(peer);
+  }
+
+  function setCardSelectionState(card, selected) {
+    const p = card.dataset.path;
+    if (selected) selectedFilePaths.add(p);
+    else selectedFilePaths.delete(p);
+    card.classList.toggle('selected', selected);
+    const chk = card.querySelector('.op-card-checkbox');
+    if (chk) chk.checked = selected;
+  }
   function updateBatchActionBar() {
     const bar = document.getElementById('batch-actions-bar');
     const selectAllChk = document.getElementById('chk-select-all');
@@ -555,7 +756,7 @@
     if (count > 0) {
       if (bar) bar.style.display = 'flex';
       if (labelText) labelText.textContent = `${count} selected`;
-      if (selectAllChk) selectAllChk.checked = (count === galleryItems.length);
+      if (selectAllChk) selectAllChk.checked = (count === galleryItems.length && galleryItems.length > 0);
     } else {
       if (bar) bar.style.display = 'none';
       if (labelText) labelText.textContent = 'Select all';
@@ -615,13 +816,16 @@
         danger: true
       });
       if (confirmed) {
-        for (const p of selectedFilePaths) {
-          await remoteFsAction('/api/remote-fs/delete', { path: p });
+        const targets = Array.from(selectedFilePaths);
+        const deleted = [];
+        for (const p of targets) {
+          const ok = await remoteFsAction('/api/remote-fs/delete', { path: p });
+          if (ok) deleted.push(p);
         }
-        showToast(`Deleted ${selectedFilePaths.size} file(s)`, 'info');
-        selectedFilePaths.clear();
-        updateBatchActionBar();
-        loadCategory(activeCategory);
+        if (deleted.length > 0) {
+          showToast(`Deleted ${deleted.length} file(s)`, 'info');
+          removeDeletedPathsFromUI(deleted);
+        }
       }
     });
   }
@@ -639,6 +843,9 @@
           countEl.textContent = String(data[c]);
         }
       });
+      if (typeof data.hasAllFilesAccess === 'boolean') {
+        updateAccessNotice(data.hasAllFilesAccess);
+      }
     } catch (err) {
       console.warn('Failed to load category counts:', err);
     }
@@ -737,6 +944,7 @@
 
     const gallery = document.getElementById('op-gallery-container');
     const pathText = document.getElementById('hero-path-text');
+    const btnUp = document.getElementById('btn-hero-path-up');
     if (gallery) gallery.innerHTML = '<div class="op-empty-card"><div class="op-spinner"></div><p>Loading folder…</p></div>';
 
     try {
@@ -744,8 +952,14 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to list directory');
       heroRemotePath = data.currentPath || '';
+      heroParentPath = data.parentPath || null;
       if (pathText) pathText.textContent = heroRemotePath || '/';
-      renderDateGroupedGallery(data.entries || [], peer);
+      if (btnUp) btnUp.disabled = !heroParentPath;
+      updateAccessNotice(data.hasAllFilesAccess);
+      const entries = data.entries || [];
+      galleryItems = entries.filter((e) => !e.isDirectory);
+      categoryTotal = galleryItems.length;
+      renderDateGroupedGallery(entries, peer);
     } catch (err) {
       if (gallery) {
         gallery.innerHTML = `<div class="op-empty-card"><p style="color: var(--danger);">Failed: ${escapeHtml(err.message)}</p></div>`;
@@ -756,10 +970,9 @@
   const btnPathUp = document.getElementById('btn-hero-path-up');
   if (btnPathUp) {
     btnPathUp.addEventListener('click', () => {
-      if (!heroRemotePath) return;
-      const parts = heroRemotePath.split(/[\\/]/).filter(Boolean);
-      parts.pop();
-      loadRemoteDirectory(parts.join('/') || '/');
+      if (heroParentPath) {
+        loadRemoteDirectory(heroParentPath);
+      }
     });
   }
 
@@ -778,6 +991,10 @@
     const titleEl = document.getElementById('lightbox-filename');
     const sizeEl = document.getElementById('lightbox-filesize');
     const bodyEl = document.getElementById('lightbox-media-container');
+    const btnDl = document.getElementById('btn-lightbox-download');
+    const btnDel = document.getElementById('btn-lightbox-delete');
+    if (btnDl) btnDl.style.display = '';
+    if (btnDel) btnDel.style.display = '';
 
     if (titleEl) titleEl.textContent = item.name;
     if (sizeEl) sizeEl.textContent = formatBytes(item.size);
@@ -827,11 +1044,14 @@
           danger: true
         });
         if (confirmed) {
-          remoteFsAction('/api/remote-fs/delete', { path: currentLightboxItem.path }).then(() => {
-            showToast(`Deleted "${currentLightboxItem.name}"`, 'info');
+          const targetPath = currentLightboxItem.path;
+          const targetName = currentLightboxItem.name;
+          const ok = await remoteFsAction('/api/remote-fs/delete', { path: targetPath });
+          if (ok) {
+            showToast(`Deleted "${targetName}"`, 'info');
             closeLightbox();
-            loadCategory(activeCategory);
-          });
+            removeDeletedPathsFromUI([targetPath]);
+          }
         }
       }
     });
@@ -912,10 +1132,15 @@
   async function disconnectPeerLive() {
     try {
       await fetch('/api/live/disconnect', { method: 'POST' });
+      offlineConnected = false;
       await updateLiveStatus();
-      switchView('pair');
+      if (currentView === 'files' || currentView === 'clipboard') {
+        switchView('pair');
+      }
+      showToast('Disconnected from device', 'info');
     } catch (err) {
       console.error('Live disconnect failed', err);
+      showToast(`Couldn't disconnect: ${err.message}`, 'error');
     }
   }
 
@@ -933,10 +1158,16 @@
     btnHeroClip.addEventListener('click', toggleLiveClipboard);
   }
 
-  const btnHeroDisconnect = document.getElementById('btn-hero-disconnect');
-  if (btnHeroDisconnect) {
-    btnHeroDisconnect.addEventListener('click', disconnectPeerLive);
-  }
+  [
+    'btn-hero-disconnect',
+    'btn-sidebar-disconnect',
+    'btn-canvas-disconnect',
+    'btn-clipboard-disconnect',
+    'live-banner-disconnect-btn'
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', disconnectPeerLive);
+  });
 
   // ========================================================
   // SELF DEVICE & PAIRING QR/PIN
@@ -954,6 +1185,10 @@
 
       const infoHost = document.getElementById('info-hostname');
       if (infoHost) infoHost.textContent = data.displayName;
+      const inputName = document.getElementById('input-device-name');
+      if (inputName && document.activeElement !== inputName) {
+        inputName.value = data.displayName || '';
+      }
       const infoIp = document.getElementById('info-ip');
       if (infoIp) infoIp.textContent = data.address;
       const infoFolder = document.getElementById('info-folder');
@@ -1216,9 +1451,34 @@
     }
   }
 
+  function openLocalPreview(item) {
+    currentLightboxItem = null;
+    const modal = document.getElementById('modal-lightbox');
+    const titleEl = document.getElementById('lightbox-filename');
+    const sizeEl = document.getElementById('lightbox-filesize');
+    const bodyEl = document.getElementById('lightbox-media-container');
+    const btnDl = document.getElementById('btn-lightbox-download');
+    const btnDel = document.getElementById('btn-lightbox-delete');
+
+    if (titleEl) titleEl.textContent = item.name;
+    if (sizeEl) sizeEl.textContent = formatBytes(item.size || 0);
+    if (btnDl) btnDl.style.display = 'none';
+    if (btnDel) btnDel.style.display = 'none';
+
+    const localUrl = `/api/received/file?path=${encodeURIComponent(item.path)}`;
+    if (isVideo(item.name)) {
+      if (bodyEl) bodyEl.innerHTML = `<video src="${escapeHtml(localUrl)}" controls autoplay style="max-width: 100%; max-height: 75vh; border-radius: 8px;"></video>`;
+    } else if (isImage(item.name)) {
+      if (bodyEl) bodyEl.innerHTML = `<img src="${escapeHtml(localUrl)}" alt="${escapeHtml(item.name)}" style="max-width: 100%; max-height: 75vh; border-radius: 8px;">`;
+    } else {
+      if (bodyEl) bodyEl.innerHTML = `<div style="padding: 40px; color: #ffffff; text-align: center;">${icon(fileKindIcon(item.name), 64, 1.8)}<p style="margin-top: 14px;">${escapeHtml(item.name)}</p></div>`;
+    }
+    if (modal) modal.style.display = 'flex';
+  }
+
   async function remoteFsAction(endpoint, payload) {
     const peer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
-    if (!peer) return;
+    if (!peer) return false;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -1226,12 +1486,14 @@
         body: JSON.stringify({ ip: peer.address, port: peer.port, ...payload })
       });
       if (!res.ok) {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         throw new Error(data.error || 'Operation failed');
       }
+      return true;
     } catch (err) {
       console.error('Remote action failed:', err);
       showToast(`Operation failed: ${err.message}`, 'error');
+      return false;
     }
   }
 
@@ -1274,13 +1536,21 @@
         const sizes = isDone
           ? formatBytes(Number(t.totalBytes) || 0)
           : `${formatBytes(Number(t.bytesTransferred) || 0)} of ${formatBytes(Number(t.totalBytes) || 0)}`;
+        const savedPath = t.savedPath || '';
+        const canPreview = isDone && Boolean(savedPath);
+        const thumbHtml = canPreview && isImage(names[0])
+          ? `<img class="op-transfer-thumb" src="${escapeHtml(`/api/received/file?path=${encodeURIComponent(savedPath)}`)}" alt="${escapeHtml(names[0])}" loading="lazy" />`
+          : `<div class="op-transfer-icon">${icon(isReceive ? 'download' : 'upload', 16, 2)}</div>`;
+        const actionHtml = canPreview
+          ? `<button class="op-btn-secondary op-btn-sm btn-preview-transfer" data-path="${escapeHtml(savedPath)}" data-name="${escapeHtml(names[0])}" data-size="${escapeHtml(String(t.totalBytes || 0))}">${isImage(names[0]) || isVideo(names[0]) ? 'Preview' : 'Open'}</button>`
+          : `<span class="op-status-chip ${stateClass}">${escapeHtml(label)}</span>`;
         return `
           <div class="op-transfer-row ${stateClass}">
-            <div class="op-transfer-icon">${icon(isReceive ? 'download' : 'upload', 16, 2)}</div>
+            ${thumbHtml}
             <div class="op-transfer-main">
               <div class="op-transfer-top">
                 <span class="op-transfer-name" title="${escapeHtml(names.join(', '))}">${escapeHtml(title)}</span>
-                <span class="op-status-chip ${stateClass}">${escapeHtml(label)}</span>
+                ${actionHtml}
               </div>
               ${isDone ? '' : `<div class="op-progress"><div class="op-progress-fill" style="width: ${pct}%;"></div></div>`}
               <div class="op-transfer-meta">
@@ -1295,6 +1565,25 @@
         `;
       }).join('');
       list.innerHTML = `<div class="op-transfer-list">${rows}</div>`;
+
+      list.querySelectorAll('.btn-preview-transfer').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const filePath = btn.dataset.path;
+          const fileName = btn.dataset.name;
+          const fileSize = Number(btn.dataset.size || 0);
+          if (isImage(fileName) || isVideo(fileName)) {
+            openLocalPreview({ path: filePath, name: fileName, size: fileSize });
+          } else if (window.electronAPI && typeof window.electronAPI.showInFolder === 'function') {
+            await window.electronAPI.showInFolder(filePath);
+          } else {
+            await fetch('/api/open-file', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ filePath })
+            });
+          }
+        });
+      });
     } catch (err) {
       console.warn('Failed to load transfers:', err);
     }
@@ -1318,16 +1607,33 @@
         return;
       }
 
-      grid.innerHTML = `<div class="op-received-list">${files.map((f) => `
-        <div class="op-received-row">
-          <div class="op-file-tile">${icon(fileKindIcon(f.name), 16, 1.9)}</div>
-          <div class="op-received-info">
-            <div class="op-received-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
-            <div class="op-received-meta">${formatBytes(f.size)} · ${escapeHtml(formatRelativeTime(f.receivedAt))}</div>
+      grid.innerHTML = `<div class="op-received-list">${files.map((f) => {
+        const previewTile = isImage(f.name)
+          ? `<img class="op-transfer-thumb" src="${escapeHtml(`/api/received/file?path=${encodeURIComponent(f.path)}`)}" alt="${escapeHtml(f.name)}" loading="lazy" />`
+          : `<div class="op-file-tile">${icon(fileKindIcon(f.name), 16, 1.9)}</div>`;
+        const canPreviewMedia = isImage(f.name) || isVideo(f.name);
+        return `
+          <div class="op-received-row">
+            ${previewTile}
+            <div class="op-received-info">
+              <div class="op-received-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+              <div class="op-received-meta">${formatBytes(f.size)} · ${escapeHtml(formatRelativeTime(f.receivedAt))}</div>
+            </div>
+            ${canPreviewMedia ? `<button class="op-btn-secondary op-btn-sm btn-preview-rcvd-file" data-path="${escapeHtml(f.path)}" data-name="${escapeHtml(f.name)}" data-size="${escapeHtml(String(f.size || 0))}">Preview</button>` : ''}
+            <button class="op-btn-secondary op-btn-sm btn-open-rcvd-file" data-path="${escapeHtml(f.path)}">Show in folder</button>
           </div>
-          <button class="op-btn-secondary op-btn-sm btn-open-rcvd-file" data-path="${escapeHtml(f.path)}">Show in folder</button>
-        </div>
-      `).join('')}</div>`;
+        `;
+      }).join('')}</div>`;
+
+      grid.querySelectorAll('.btn-preview-rcvd-file').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          openLocalPreview({
+            path: btn.dataset.path,
+            name: btn.dataset.name,
+            size: Number(btn.dataset.size || 0)
+          });
+        });
+      });
 
       grid.querySelectorAll('.btn-open-rcvd-file').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -1552,11 +1858,21 @@
   async function loadPairedDevices() {
     const list = document.getElementById('paired-devices-list');
     const toggle = document.getElementById('chk-auto-accept-paired');
+    const keepAliveToggle = document.getElementById('chk-keep-alive');
+    const backgroundToggle = document.getElementById('chk-run-in-background');
     try {
-      const res = await fetch('/api/paired-devices');
+      const [res, settingsRes] = await Promise.all([
+        fetch('/api/paired-devices'),
+        fetch('/api/settings')
+      ]);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (toggle) toggle.checked = data.autoAcceptPaired !== false;
+      if (settingsRes.ok) {
+        const settingsData = await settingsRes.json();
+        if (keepAliveToggle) keepAliveToggle.checked = settingsData.keepAlive !== false;
+        if (backgroundToggle) backgroundToggle.checked = settingsData.runInBackground !== false;
+      }
       if (!list) return;
       const devices = Array.isArray(data.devices) ? data.devices : [];
       if (devices.length === 0) {
@@ -1617,6 +1933,83 @@
         autoAcceptToggle.checked = !wanted;
         showToast(`Couldn't save the setting: ${err.message}`, 'error');
       }
+    });
+  }
+
+  function bindBooleanSetting(checkboxId, fieldName) {
+    const el = document.getElementById(checkboxId);
+    if (!el) return;
+    el.addEventListener('change', async () => {
+      const wanted = el.checked;
+      try {
+        const r = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ [fieldName]: wanted })
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      } catch (err) {
+        el.checked = !wanted;
+        showToast(`Couldn't save the setting: ${err.message}`, 'error');
+      }
+    });
+  }
+
+  bindBooleanSetting('chk-keep-alive', 'keepAlive');
+  bindBooleanSetting('chk-run-in-background', 'runInBackground');
+
+  async function saveDeviceName() {
+    const input = document.getElementById('input-device-name');
+    const btn = document.getElementById('btn-save-device-name');
+    if (!input) return;
+    const nextName = input.value.trim();
+    if (!nextName) {
+      showToast('Enter a name for this PC', 'warning');
+      input.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: nextName })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      await loadSelfInfo();
+      showToast(`Device name updated to "${data.displayName || nextName}"`, 'success');
+    } catch (err) {
+      showToast(`Couldn't save device name: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  const btnSaveDeviceName = document.getElementById('btn-save-device-name');
+  const inputDeviceName = document.getElementById('input-device-name');
+  if (btnSaveDeviceName) {
+    btnSaveDeviceName.addEventListener('click', saveDeviceName);
+  }
+  if (inputDeviceName) {
+    inputDeviceName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveDeviceName();
+      }
+    });
+  }
+  const btnEditProfileName = document.getElementById('btn-edit-profile-name');
+  if (btnEditProfileName) {
+    btnEditProfileName.addEventListener('click', () => {
+      switchView('settings');
+      setTimeout(() => {
+        const input = document.getElementById('input-device-name');
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }, 60);
     });
   }
 
@@ -2045,6 +2438,7 @@
     });
     sse.addEventListener('live_connected', () => updateLiveStatus());
     sse.addEventListener('live_disconnected', () => updateLiveStatus());
+    sse.addEventListener('self_updated', () => loadSelfInfo());
     sse.addEventListener('clipboard_sync', () => loadClipboardHistory());
     sse.addEventListener('incoming_request', (e) => {
       try {
@@ -2135,11 +2529,13 @@
         const peer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
         if (currentView === 'files' && peer) {
           try {
-            const gallery = document.getElementById('op-date-gallery');
+            const gallery = document.getElementById('op-gallery-container');
             if (gallery) gallery.innerHTML = '<div class="op-empty-card"><div class="op-spinner"></div><p>Searching your phone…</p></div>';
             const res = await fetch(`/api/remote-search?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&q=${encodeURIComponent(q)}`);
             const data = await res.json();
             const entries = data.entries || [];
+            galleryItems = entries;
+            categoryTotal = entries.length;
             if (gallery) {
               if (entries.length === 0) {
                 gallery.innerHTML = `<div class="op-empty-card"><p>No files match "${escapeHtml(q)}"</p><button class="op-btn-secondary op-btn-sm" style="margin-top:10px;" id="btn-clear-search">Clear Search</button></div>`;

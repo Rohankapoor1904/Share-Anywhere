@@ -5,6 +5,8 @@ import android.content.Intent
 import android.location.LocationManager
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
@@ -22,8 +24,10 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
+import com.google.android.gms.nearby.connection.BandwidthInfo
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
+import com.google.android.gms.nearby.connection.ConnectionOptions
 import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.ConnectionsClient
 import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
@@ -34,6 +38,7 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -42,6 +47,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Offline phone-to-phone transport over Google Nearby Connections (BLE discovery,
@@ -78,6 +84,41 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     /** payloadId -> [lastEmitMillis, lastEmitBytes] for 150 ms throttled progress + speed. */
     private val progressClock = ConcurrentHashMap<Long, LongArray>()
+
+    private val activeTransferLockCount = AtomicInteger(0)
+    private val wifiLock: WifiManager.WifiLock? by lazy {
+        try {
+            val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm?.createWifiLock(mode, "LocalShare:NearbyTransferLock")?.apply {
+                setReferenceCounted(false)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun acquireWifiLock() {
+        if (activeTransferLockCount.incrementAndGet() == 1) {
+            try {
+                wifiLock?.let { if (!it.isHeld) it.acquire() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun releaseWifiLock() {
+        if (activeTransferLockCount.decrementAndGet() <= 0) {
+            activeTransferLockCount.set(0)
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+        }
+    }
 
     override fun getName(): String = "NearbyModule"
 
@@ -134,7 +175,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun startAdvertising(endpointInfo: String, promise: Promise) {
-        val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
+        val options = AdvertisingOptions.Builder()
+            .setStrategy(STRATEGY)
+            .setLowPower(false)
+            .build()
         client.startAdvertising(endpointInfo.toByteArray(Charsets.UTF_8), SERVICE_ID, lifecycleCallback, options)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
@@ -148,7 +192,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun startDiscovery(promise: Promise) {
-        val options = DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
+        val options = DiscoveryOptions.Builder()
+            .setStrategy(STRATEGY)
+            .setLowPower(false)
+            .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
@@ -179,6 +226,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
         for (id in incoming.keys.toList()) discardIncoming(id)
         progressClock.clear()
+        activeTransferLockCount.set(0)
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {}
         promise.resolve(true)
     }
 
@@ -188,7 +239,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun requestConnection(endpointId: String, endpointInfo: String, promise: Promise) {
-        client.requestConnection(endpointInfo.toByteArray(Charsets.UTF_8), endpointId, lifecycleCallback)
+        val options = ConnectionOptions.Builder()
+            .setLowPower(false)
+            .build()
+        client.requestConnection(endpointInfo.toByteArray(Charsets.UTF_8), endpointId, lifecycleCallback, options)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
                 if (statusOf(e) == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
@@ -266,9 +320,11 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
             promise.reject("ERR_NEARBY_UNKNOWN_PAYLOAD", "No prepared file for payload $payloadIdStr")
             return
         }
+        acquireWifiLock()
         client.sendPayload(endpointId, record.payload)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
+                releaseWifiLock()
                 releaseOutgoing(id)
                 promise.reject("ERR_NEARBY_SEND_FILE", describe(e), e)
             }
@@ -334,7 +390,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                 val digest = MessageDigest.getInstance("SHA-256")
                 var size = 0L
                 openIncoming(record.payload).use { input ->
-                    FileOutputStream(target).use { out ->
+                    BufferedOutputStream(FileOutputStream(target), COPY_BUFFER).use { out ->
                         val buffer = ByteArray(COPY_BUFFER)
                         while (true) {
                             val read = input.read(buffer)
@@ -343,7 +399,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                             digest.update(buffer, 0, read)
                             size += read
                         }
-                        out.fd.sync()
+                        out.flush()
                     }
                 }
                 incoming.remove(id)
@@ -433,6 +489,19 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                 putString("endpointId", endpointId)
             })
         }
+
+        override fun onBandwidthChanged(endpointId: String, bandwidthInfo: BandwidthInfo) {
+            val quality = when (bandwidthInfo.quality) {
+                BandwidthInfo.Quality.HIGH -> "HIGH"
+                BandwidthInfo.Quality.MEDIUM -> "MEDIUM"
+                BandwidthInfo.Quality.LOW -> "LOW"
+                else -> "UNKNOWN"
+            }
+            sendEvent("NearbyBandwidthChanged", Arguments.createMap().apply {
+                putString("endpointId", endpointId)
+                putString("quality", quality)
+            })
+        }
     }
 
     private val payloadCallback = object : PayloadCallback() {
@@ -451,6 +520,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                 }
                 Payload.Type.FILE -> {
                     incoming[payload.id] = IncomingFile(endpointId, payload)
+                    acquireWifiLock()
                     sendEvent("NearbyIncomingFile", Arguments.createMap().apply {
                         putString("endpointId", endpointId)
                         putString("payloadId", payload.id.toString())
@@ -510,6 +580,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
             if (terminal) {
                 progressClock.remove(id)
+                releaseWifiLock()
                 if (direction == "send") releaseOutgoing(id)
                 // A received file that failed or was cancelled is never saved.
                 if (direction == "receive" && status != "success") discardIncoming(id)
@@ -660,6 +731,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     override fun invalidate() {
         client.stopAllEndpoints()
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
+        activeTransferLockCount.set(0)
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {}
         ioExecutor.shutdown()
         super.invalidate()
     }
@@ -670,7 +745,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
         private val STRATEGY: Strategy = Strategy.P2P_POINT_TO_POINT
         /** ConnectionsClient.MAX_BYTES_DATA_SIZE (32 KiB). */
         const val MAX_BYTES_PAYLOAD = 32768
-        private const val COPY_BUFFER = 256 * 1024
+        private const val COPY_BUFFER = 512 * 1024
         private const val PROGRESS_INTERVAL_MS = 150L
     }
 }

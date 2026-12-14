@@ -1,14 +1,21 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, Notification, clipboard, screen } = require('electron');
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, Notification, clipboard, screen, Tray, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
 const { DesktopEngine } = require('./engine/desktop-node');
 const fsService = require('../nodejs-assets/nodejs-project/fs-service');
 
 let mainWindow = null;
 let engine = null;
+let tray = null;
 /** Pending Web Bluetooth chooser callback (select-bluetooth-device). */
 let bluetoothSelectCallback = null;
 let isShuttingDown = false;
+let isExplicitQuit = false;
+let trayNoticeShown = false;
+/** @type {(() => Promise<void>) | null} */
+let createWindow = null;
 /** Resolves once the engine has started (or failed); shared by every window created. */
 let engineReady = null;
 /** Why the engine couldn't start, shown in the window instead of a blank screen. */
@@ -122,6 +129,154 @@ function revealWindow() {
   mainWindow.moveTop();
 }
 
+function shouldRunInBackground() {
+  return Boolean(engine && engine.runInBackground !== false);
+}
+
+/** Generate a fallback 16x16 RGBA PNG icon when bundled assets aren't present. */
+function createFallbackIconImage() {
+  const size = 16;
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * (1 + size * 4);
+    raw[rowStart] = 0; // filter type 0
+    for (let x = 0; x < size; x += 1) {
+      const px = rowStart + 1 + x * 4;
+      const dx = x - 7.5;
+      const dy = y - 7.5;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= 7.2) {
+        // Lightning bolt pixels in white over electric blue circle
+        const isBolt =
+          (y >= 3 && y <= 7 && x >= 7 && x <= 10 && x + y <= 16) ||
+          (y >= 7 && y <= 8 && x >= 5 && x <= 11) ||
+          (y >= 8 && y <= 12 && x >= 5 && x <= 8 && x + y >= 15);
+        raw[px] = isBolt ? 255 : 62;
+        raw[px + 1] = isBolt ? 255 : 99;
+        raw[px + 2] = isBolt ? 255 : 221;
+        raw[px + 3] = 255;
+      } else {
+        raw[px + 3] = 0;
+      }
+    }
+  }
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
+  return nativeImage.createFromBuffer(png);
+}
+
+function resolveAppIcon() {
+  const candidates = [
+    path.join(__dirname, '..', 'assets', 'icon.png'),
+    path.join(__dirname, '..', 'assets', 'icon.ico')
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (img && !img.isEmpty()) return img;
+    }
+  }
+  return createFallbackIconImage();
+}
+
+function createTrayImage() {
+  const appIcon = resolveAppIcon();
+  if (appIcon && !appIcon.isEmpty()) {
+    const resized = appIcon.resize({ width: 16, height: 16, quality: 'best' });
+    if (resized && !resized.isEmpty()) return resized;
+    return appIcon;
+  }
+  return createFallbackIconImage();
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const peerName = engine && engine.connectedPeer ? (engine.connectedPeer.displayName || engine.connectedPeer.address) : '';
+  const statusLabel = peerName ? `Connected: ${peerName}` : 'Ready in background';
+  tray.setToolTip(`Share Anywhere — ${statusLabel}`);
+  const contextMenu = Menu.buildFromTemplate([
+    { label: statusLabel, enabled: false },
+    ...(peerName ? [{
+      label: 'Disconnect',
+      click: () => {
+        if (engine && typeof engine.disconnectLivePeer === 'function') {
+          engine.disconnectLivePeer();
+        }
+      }
+    }] : []),
+    { type: 'separator' },
+    {
+      label: 'Open Share Anywhere',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          revealWindow();
+        } else if (typeof createWindow === 'function') {
+          createWindow().catch((err) => console.error('Failed opening window from tray:', err));
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Share Anywhere',
+      click: () => {
+        isExplicitQuit = true;
+        app.quit();
+      }
+    }
+  ]);
+  tray.setContextMenu(contextMenu);
+}
+
+function ensureTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(createTrayImage());
+    tray.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isVisible()) mainWindow.focus();
+        else revealWindow();
+      } else if (typeof createWindow === 'function') {
+        createWindow().catch((err) => console.error('Failed opening window from tray click:', err));
+      }
+    });
+    updateTrayMenu();
+  } catch (err) {
+    console.warn('Tray initialization failed:', err.message);
+  }
+}
+
 /**
  * A plain page explaining why the app can't run, instead of an invisible window.
  * @param {string} reason
@@ -214,9 +369,12 @@ if (!gotTheLock) {
           n.on('click', () => revealWindow());
           n.show();
         };
+        engine.onLiveStateChanged = () => updateTrayMenu();
+        engine.onSettingsChanged = () => updateTrayMenu();
         await withTimeout(engine.start(), ENGINE_START_TIMEOUT_MS, 'Starting the sharing service');
         engineError = '';
         console.info(`Engine started; control UI on port ${engine.controlPort}`);
+        ensureTray();
       } catch (err) {
         engineError = err && err.message ? err.message : String(err);
         console.error('Failed starting DesktopEngine:', err);
@@ -225,7 +383,7 @@ if (!gotTheLock) {
     return engineReady;
   }
 
-  async function createWindow() {
+  createWindow = async function createWindowImpl() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       revealWindow();
       return;
@@ -242,6 +400,7 @@ if (!gotTheLock) {
     const height = Math.min(780, Math.round(workArea.height * 0.88));
     const windowOpts = {
       title: 'Share Anywhere',
+      icon: resolveAppIcon(),
       width,
       height,
       minWidth: Math.min(920, width),
@@ -309,6 +468,25 @@ if (!gotTheLock) {
       } else {
         win.loadURL(startupErrorPage(`The app window keeps crashing (${details.reason}).`))
           .catch((err) => console.error('Failed to show the error page:', err));
+      }
+    });
+
+    win.on('close', (e) => {
+      if (!isExplicitQuit && !isShuttingDown && shouldRunInBackground()) {
+        e.preventDefault();
+        ensureTray();
+        win.hide();
+        updateTrayMenu();
+        if (!trayNoticeShown && Notification.isSupported()) {
+          trayNoticeShown = true;
+          const n = new Notification({
+            title: 'Share Anywhere is running in the background',
+            body: 'Your phone connection stays active. Click the tray icon to reopen.'
+          });
+          n.on('click', () => revealWindow());
+          n.show();
+        }
+        return;
       }
     });
 
@@ -447,6 +625,10 @@ if (!gotTheLock) {
     .catch((err) => console.error('Failed to open the main window:', err));
 
   app.on('window-all-closed', () => {
+    if (!isExplicitQuit && shouldRunInBackground()) {
+      ensureTray();
+      return;
+    }
     if (process.platform !== 'darwin') {
       app.quit();
     }
@@ -459,9 +641,14 @@ if (!gotTheLock) {
   });
 
   app.on('before-quit', (e) => {
+    isExplicitQuit = true;
     if (isShuttingDown) return;
     isShuttingDown = true;
     e.preventDefault();
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
     console.info('Quitting');
     // Never linger as a window-less background process: exit after a few seconds
     // even if something is still holding a connection open.

@@ -562,6 +562,59 @@ input[type="checkbox"]:hover:not(:checked) {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  flex: 1;
+}
+
+.op-profile-edit-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: background var(--transition-speed) ease, color var(--transition-speed) ease, opacity var(--transition-speed) ease;
+}
+
+.op-profile-edit-btn:hover {
+  background: var(--bg-pill-hover);
+  color: var(--text-main);
+  opacity: 1;
+}
+
+.op-primary-sidebar.collapsed .op-profile-edit-btn {
+  display: none;
+}
+
+.op-subnav-disconnect:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.op-subnav-disconnect:hover .op-subnav-icon {
+  color: var(--danger);
+}
+
+.op-action-danger:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.op-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 300px;
+  width: 100%;
+  justify-content: flex-end;
+}
+
+.op-rename-input {
+  height: 30px;
+  font-size: 12.5px;
+  max-width: 220px;
 }
 
 .op-profile-name {
@@ -1308,6 +1361,34 @@ input[type="checkbox"]:hover:not(:checked) {
   white-space: nowrap;
 }
 
+.op-access-notice {
+  margin: 8px var(--pad-x) 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--warning-soft, rgba(245, 158, 11, 0.12));
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: var(--text-main);
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.op-load-more-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 16px 0 8px;
+}
+
+.op-load-more-meta {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 /* --------------------------------------------------------------------------
    11. Gallery
    -------------------------------------------------------------------------- */
@@ -1366,7 +1447,18 @@ input[type="checkbox"]:hover:not(:checked) {
   border: 1px solid var(--border-subtle);
   overflow: hidden;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition: border-color var(--transition-speed) ease, box-shadow 0.18s ease, transform 0.18s var(--ease-out);
+}
+
+.op-transfer-thumb {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--bg-pill-hover);
 }
 
 .op-file-card:hover {

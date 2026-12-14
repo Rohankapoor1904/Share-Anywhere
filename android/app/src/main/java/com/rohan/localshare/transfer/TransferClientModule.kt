@@ -5,7 +5,10 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import okhttp3.MediaType
@@ -15,12 +18,17 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -36,9 +44,67 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
     override fun getName(): String = "TransferClientModule"
 
     private val connectionPool = okhttp3.ConnectionPool(5, 60, TimeUnit.SECONDS)
+    private val activeTransferLockCount = AtomicInteger(0)
+    private val wifiLock: WifiManager.WifiLock? by lazy {
+        try {
+            val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm?.createWifiLock(mode, "LocalShare:ClientTransferLock")?.apply {
+                setReferenceCounted(false)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun acquireWifiLock() {
+        if (activeTransferLockCount.incrementAndGet() == 1) {
+            try {
+                wifiLock?.let { if (!it.isHeld) it.acquire() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun releaseWifiLock() {
+        if (activeTransferLockCount.decrementAndGet() <= 0) {
+            activeTransferLockCount.set(0)
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private class HighThroughputSocketFactory : SocketFactory() {
+        private val delegate = getDefault()
+
+        private fun tune(socket: Socket): Socket {
+            try {
+                socket.tcpNoDelay = true
+                socket.sendBufferSize = 512 * 1024
+                socket.receiveBufferSize = 512 * 1024
+            } catch (_: Exception) {}
+            return socket
+        }
+
+        override fun createSocket(): Socket = tune(delegate.createSocket())
+        override fun createSocket(host: String, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            tune(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            tune(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
+    private val tunedSocketFactory = HighThroughputSocketFactory()
 
     private val sharedHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .socketFactory(tunedSocketFactory)
             .connectionPool(connectionPool)
             .connectTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
@@ -90,6 +156,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         sslContext.init(null, arrayOf<TrustManager>(trustManager), java.security.SecureRandom())
 
         return OkHttpClient.Builder()
+            .socketFactory(tunedSocketFactory)
             .connectionPool(connectionPool)
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { _, _ -> true } // Pinned by cert fingerprint, not DNS name
@@ -127,6 +194,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         Thread {
             val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
             activeCancelFlags[sessionId] = cancelFlag
+            acquireWifiLock()
 
             try {
                 val client = getClient(null)
@@ -304,6 +372,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                 promise.reject("ERR_STREAM_FAILED", e.localizedMessage, e)
             } finally {
                 activeCancelFlags.remove(sessionId)
+                releaseWifiLock()
             }
         }.start()
     }
@@ -429,12 +498,55 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
     }
 
     /**
+     * Stream a full local file or content:// URI as an HTTP POST body (used by LocalSend v2).
+     */
+    @ReactMethod
+    fun uploadFilePost(url: String, fileUri: String, totalBytes: Double, promise: Promise) {
+        Thread {
+            acquireWifiLock()
+            try {
+                val client = getClient(null)
+                val length = totalBytes.toLong()
+                val body = object : RequestBody() {
+                    override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+                    override fun contentLength(): Long = length
+                    override fun isOneShot(): Boolean = true
+                    override fun writeTo(sink: BufferedSink) {
+                        openSliceStream(fileUri).use { stream ->
+                            val buf = ByteArray(512 * 1024)
+                            while (true) {
+                                val r = stream.read(buf)
+                                if (r == -1) break
+                                sink.write(buf, 0, r)
+                            }
+                        }
+                    }
+                }
+                val request = Request.Builder().url(url).post(body).build()
+                client.newCall(request).execute().use { response ->
+                    val responseBody = response.body?.string() ?: "{}"
+                    if (response.isSuccessful) {
+                        promise.resolve(responseBody)
+                    } else {
+                        promise.reject("ERR_UPLOAD_POST_${response.code}", responseBody)
+                    }
+                }
+            } catch (e: Exception) {
+                promise.reject("ERR_UPLOAD_POST", e.localizedMessage, e)
+            } finally {
+                releaseWifiLock()
+            }
+        }.start()
+    }
+
+    /**
      * Stream a remote /v1/fs/download file directly into Downloads/LocalShare/<fileName>.
      * Real bytes are written to disk; nothing is buffered in the JS layer.
      */
     @ReactMethod
     fun downloadUrlToFile(url: String, fileName: String, promise: Promise) {
         Thread {
+            acquireWifiLock()
             try {
                 val dir = File(
                     android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
@@ -457,7 +569,15 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                             return@use
                         }
                     body.byteStream().use { input ->
-                        destFile.outputStream().use { output -> input.copyTo(output) }
+                        BufferedOutputStream(destFile.outputStream(), 512 * 1024).use { output ->
+                            val buf = ByteArray(256 * 1024)
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r == -1) break
+                                output.write(buf, 0, r)
+                            }
+                            output.flush()
+                        }
                     }
                     val result = Arguments.createMap()
                     result.putString("savedPath", destFile.absolutePath)
@@ -466,6 +586,8 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                 }
             } catch (e: Exception) {
                 promise.reject("ERR_DOWNLOAD_URL", e.localizedMessage, e)
+            } finally {
+                releaseWifiLock()
             }
         }.start()
     }

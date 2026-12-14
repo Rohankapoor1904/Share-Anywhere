@@ -160,6 +160,13 @@ export const NativeBridge = {
     throw new Error('TransferClientModule.uploadChunkFromUri is not available');
   },
 
+  async uploadFilePost(url, fileUri, totalBytes) {
+    if (TransferClientModule && TransferClientModule.uploadFilePost) {
+      return TransferClientModule.uploadFilePost(url, fileUri, totalBytes);
+    }
+    throw new Error('TransferClientModule.uploadFilePost is not available');
+  },
+
   // Native sender: reads the file once, hashes as it goes. useStream sends the whole
   // remainder in one request (/v1/stream); otherwise sequential chunkSize PUTs to /v1/chunk.
   async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false) {
@@ -214,9 +221,30 @@ export const NativeBridge = {
     return false;
   },
 
+  async getBackCameraId() {
+    if (StorageModule && StorageModule.getBackCameraId) {
+      return StorageModule.getBackCameraId();
+    }
+    return null;
+  },
+
   async openRemoteStreamUrl(url, mimeType) {
     if (StorageModule && StorageModule.openRemoteStreamUrl) {
       return StorageModule.openRemoteStreamUrl(url, mimeType || 'application/octet-stream');
+    }
+    return false;
+  },
+
+  async openLocalFile(filePath, mimeType = '', showChooser = true) {
+    if (StorageModule && StorageModule.openLocalFile) {
+      return StorageModule.openLocalFile(filePath, mimeType, Boolean(showChooser));
+    }
+    return null;
+  },
+
+  async openContainingFolder(filePath) {
+    if (StorageModule && StorageModule.openContainingFolder) {
+      return StorageModule.openContainingFolder(filePath);
     }
     return false;
   },

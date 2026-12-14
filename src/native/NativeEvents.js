@@ -20,7 +20,8 @@ const NEARBY_EVENTS = {
   NearbyDisconnected: 'onDisconnected',
   NearbyControl: 'onControl',
   NearbyIncomingFile: 'onIncomingFile',
-  NearbyPayloadProgress: 'onPayloadProgress'
+  NearbyPayloadProgress: 'onPayloadProgress',
+  NearbyBandwidthChanged: 'onBandwidthChanged'
 };
 
 class NativeEventsManager {

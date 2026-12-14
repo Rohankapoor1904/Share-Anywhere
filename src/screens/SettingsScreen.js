@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
+  TextInput,
   Switch,
   TouchableOpacity,
   StyleSheet,
@@ -19,6 +20,7 @@ export default function SettingsScreen() {
     settings,
     updateSettings,
     selfDevice,
+    setDisplayName,
     autoReconnect,
     toggleAutoReconnect,
     liveClipboardEnabled,
@@ -28,6 +30,24 @@ export default function SettingsScreen() {
   } = useLocalShare();
   const { theme, themeId, setThemeId, availableThemes } = useTheme();
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [deviceNameInput, setDeviceNameInput] = useState(selfDevice.displayName || '');
+  const [savingName, setSavingName] = useState(false);
+
+  useEffect(() => {
+    setDeviceNameInput(selfDevice.displayName || '');
+  }, [selfDevice.displayName]);
+
+  const handleSaveDeviceName = async () => {
+    const trimmed = deviceNameInput.trim();
+    if (!trimmed || savingName) return;
+    setSavingName(true);
+    try {
+      const saved = await setDisplayName(trimmed);
+      setDeviceNameInput(saved);
+    } finally {
+      setSavingName(false);
+    }
+  };
 
   const handleToggleAutoAcceptTrusted = (val) => {
     updateSettings({ autoAcceptTrusted: val });
@@ -54,6 +74,49 @@ export default function SettingsScreen() {
               Appearance, live ecosystem sync, and security
             </Text>
           </View>
+
+          {/* Device Identity Card */}
+          <GlassCard style={styles.card}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.primary }]}>Device Identity</Text>
+            <Text style={[styles.sectionSubtitle, { color: theme.colors.textSecondary }]}>
+              Choose how this phone appears to nearby PCs and phones.
+            </Text>
+            <View style={styles.nameRow}>
+              <TextInput
+                testID="settings-device-name-input"
+                style={[
+                  styles.nameInput,
+                  {
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.border,
+                    color: theme.colors.text
+                  }
+                ]}
+                value={deviceNameInput}
+                onChangeText={setDeviceNameInput}
+                maxLength={32}
+                placeholder="Device name" // justified: TextInput hint
+                placeholderTextColor={theme.colors.textMuted} // justified: TextInput hint
+                returnKeyType="done"
+                onSubmitEditing={handleSaveDeviceName}
+              />
+              <TouchableOpacity
+                testID="settings-device-name-save"
+                style={[
+                  styles.saveNameBtn,
+                  {
+                    backgroundColor: theme.colors.primary,
+                    opacity: !deviceNameInput.trim() || deviceNameInput.trim() === selfDevice.displayName || savingName ? 0.5 : 1
+                  }
+                ]}
+                disabled={!deviceNameInput.trim() || deviceNameInput.trim() === selfDevice.displayName || savingName}
+                onPress={handleSaveDeviceName}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.saveNameBtnText}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </GlassCard>
 
           {/* Live Ecosystem & Automation Card */}
           <GlassCard style={styles.card}>
@@ -368,6 +431,34 @@ const styles = StyleSheet.create({
   settingTextContainer: {
     flex: 1,
     marginRight: 16
+  },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10
+  },
+  nameInput: {
+    flex: 1,
+    height: 42,
+    borderWidth: 1,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    paddingHorizontal: 12,
+    fontSize: 14,
+    fontWeight: '600'
+  },
+  saveNameBtn: {
+    height: 42,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  saveNameBtnText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700'
   },
   settingLabel: {
     fontSize: 14,

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Animated, StyleSheet, Linking, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, Animated, StyleSheet, Image, Alert } from 'react-native';
 import GlassCard from './GlassCard';
 import Icon from './Icon';
 import { fileTypeIcon } from './iconPaths';
 import { formatBytes, formatSpeed, formatEta } from '../utils/byteFormat';
+import { NativeBridge } from '../native/NativeBridge';
 import { useTheme } from '../theme';
 
 const AnimatedView = /** @type {any} */ (Animated.View);
@@ -26,11 +27,13 @@ function clampPercent(percent) {
  * @param {string} [props.transfer.status] - 'queued' | 'in_progress' | 'completed' | 'failed' | 'cancelled'
  * @param {'send' | 'receive'} [props.transfer.direction]
  * @param {string} [props.transfer.filePath]
+ * @param {string} [props.transfer.savedPath]
  * @param {string} [props.transfer.path]
+ * @param {{ path?: string }} [props.transfer.file]
  * @param {string} [props.transfer.errorMessage]
  * @param {(sessionId: string) => void} [props.onCancel]
  * @param {(sessionId: string) => void} [props.onRetry]
- * @param {(transfer: object) => void} [props.onOpen]
+ * @param {(transfer: object, options?: { previewOnly?: boolean }) => void} [props.onOpen]
  */
 export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
   const { theme } = useTheme();
@@ -64,31 +67,51 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
   }, [percent, progressAnim]);
 
   const iconName = fileTypeIcon(fileName);
+  const localPath = transfer.filePath || transfer.savedPath || transfer.path || (transfer.file && transfer.file.path) || '';
+  const isImageFile = /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(fileName);
+  const imageUri = localPath
+    ? (localPath.startsWith('file://') || localPath.startsWith('content://') ? localPath : `file://${localPath}`)
+    : '';
 
   const handleOpenFallback = async () => {
-    const filePath = transfer.filePath || transfer.path;
-    if (!filePath) return;
+    if (!localPath) {
+      Alert.alert('Unavailable', `File location for ${fileName} is not available.`);
+      return;
+    }
     try {
-      const url = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
-      const supported = await Linking.canOpenURL(url);
-      if (supported) {
-        await Linking.openURL(url);
+      const isApk = /\.(apk|xapk|apkm|apks)$/i.test(fileName);
+      if (isApk) {
+        await NativeBridge.openContainingFolder(localPath);
       } else {
-        Alert.alert('Cannot Open', `No compatible app found to open ${fileName}.`);
+        await NativeBridge.openLocalFile(localPath, '', true);
       }
     } catch (err) {
       Alert.alert('Error', err.message || 'Could not open file.');
     }
   };
 
-  // Completed transfer: Clean, quiet 1-row history item (No full progress bar, no loud pills)
+  // Completed transfer: Clean, quiet 1-row history item with thumbnail preview when available
   if (status === 'completed') {
+    const canOpenOrPreview = Boolean(onOpen || localPath);
     return (
       <GlassCard style={styles.completedCard}>
-        <View style={styles.completedRow}>
-          <View style={[styles.completedGlyph, { backgroundColor: theme.colors.fill }]}>
-            <Icon name={iconName} size={18} color={theme.colors.textSecondary} strokeWidth={1.9} />
-          </View>
+        <TouchableOpacity
+          style={styles.completedRow}
+          activeOpacity={canOpenOrPreview ? 0.7 : 1}
+          disabled={!canOpenOrPreview}
+          onPress={() => (onOpen ? onOpen(transfer, { previewOnly: true }) : handleOpenFallback())}
+        >
+          {isImageFile && imageUri ? (
+            <Image
+              source={{ uri: imageUri }}
+              style={[styles.completedThumb, { backgroundColor: theme.colors.fill }]}
+              resizeMode="cover"
+            />
+          ) : (
+            <View style={[styles.completedGlyph, { backgroundColor: theme.colors.fill }]}>
+              <Icon name={iconName} size={18} color={theme.colors.textSecondary} strokeWidth={1.9} />
+            </View>
+          )}
 
           <View style={styles.completedInfo}>
             <Text style={[styles.fileName, { color: theme.colors.text }]} numberOfLines={1}>
@@ -113,7 +136,7 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
               <Icon name="check" size={15} color={theme.colors.success} strokeWidth={2.4} />
             </View>
           )}
-        </View>
+        </TouchableOpacity>
       </GlassCard>
     );
   }
@@ -221,6 +244,13 @@ const styles = StyleSheet.create({
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',
+    marginRight: 10
+  },
+  completedThumb: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    borderCurve: 'continuous',
     marginRight: 10
   },
   completedInfo: {

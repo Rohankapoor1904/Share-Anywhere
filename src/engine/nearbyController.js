@@ -51,6 +51,7 @@ const ORPHAN_PAYLOAD_GRACE_MS = 10000;
 const IDLE_DISCONNECT_MS = 4000;
 /** Throughput is classified after this much of a file has streamed. */
 const BANDWIDTH_SAMPLE_MS = 3000;
+const BANDWIDTH_UPGRADE_WAIT_MS = 2500;
 const SLOW_BYTES_PER_SEC = 512 * 1024;
 const FAST_BYTES_PER_SEC = 2 * 1024 * 1024;
 
@@ -188,7 +189,8 @@ export class NearbyController {
       onDisconnected: guard('disconnected', (e) => this._onDisconnected(e)),
       onControl: guard('control', (e) => this._onControl(e)),
       onIncomingFile: guard('incomingFile', (e) => this._onIncomingFile(e)),
-      onPayloadProgress: guard('payloadProgress', (e) => this._onPayloadProgress(e))
+      onPayloadProgress: guard('payloadProgress', (e) => this._onPayloadProgress(e)),
+      onBandwidthChanged: guard('bandwidthChanged', (e) => this._onBandwidthChanged(e))
     });
   }
 
@@ -385,6 +387,14 @@ export class NearbyController {
     });
     session.currentPayloadId = payloadId;
 
+    // Wait briefly for Nearby Connections to upgrade from Bluetooth to Wi-Fi Direct/Hotspot
+    // before sending large files so bytes don't start crawling on the slow BT channel.
+    const ep = this.endpoints.get(session.endpointId);
+    if (this.transport.supportsBandwidthUpgrade && ep && ep.bandwidthQuality !== 'HIGH' && desc.fileSize > 256 * 1024) {
+      await this._waitForBandwidthUpgrade(ep, session);
+      this._throwIfCancelled(session);
+    }
+
     // Announce before the bytes flow; the receiver tolerates either arrival order.
     await this.transport.sendControl(session.endpointId, encodeControl({
       t: NearbyMessageType.FILE_START,
@@ -556,6 +566,11 @@ export class NearbyController {
     if (ep) {
       ep.state = 'discovered';
       ep.remote = null;
+      ep.bandwidthQuality = '';
+      if (ep.upgradeWaiter) {
+        ep.upgradeWaiter.resolve('disconnected');
+        ep.upgradeWaiter = null;
+      }
       if (ep.connectWaiter) ep.connectWaiter.reject(lost);
     }
     for (const session of Array.from(this.outgoing.values())) {
@@ -620,6 +635,42 @@ export class NearbyController {
       default:
         logger.warn(`Unhandled Nearby message type ${msg.t}`);
     }
+  }
+
+  _onBandwidthChanged({ endpointId, quality }) {
+    const ep = this.endpoints.get(endpointId);
+    if (!ep) return;
+    const normalized = String(quality || '').toUpperCase();
+    ep.bandwidthQuality = normalized;
+    if (normalized === 'HIGH' || normalized === 'LOW') {
+      this.onPeerBandwidth(endpointId, normalized);
+    }
+    if (normalized === 'HIGH' && ep.upgradeWaiter) {
+      ep.upgradeWaiter.resolve('HIGH');
+      ep.upgradeWaiter = null;
+    }
+  }
+
+  async _waitForBandwidthUpgrade(ep, session) {
+    if (ep.bandwidthQuality === 'HIGH') return;
+    if (!ep.upgradeWaiter) {
+      const waiter = createWaiter('nearby_bandwidth_upgrade', 0);
+      const timer = this._later(() => {
+        if (ep.upgradeWaiter === waiter) ep.upgradeWaiter = null;
+        waiter.resolve('timeout');
+      }, BANDWIDTH_UPGRADE_WAIT_MS);
+      waiter.promise.finally(() => {
+        clearTimeout(timer);
+        this.timers.delete(timer);
+      });
+      session.waiters.add(waiter);
+      waiter.promise.then(
+        () => session.waiters.delete(waiter),
+        () => session.waiters.delete(waiter)
+      );
+      ep.upgradeWaiter = waiter;
+    }
+    await ep.upgradeWaiter.promise;
   }
 
   _onIncomingFile({ endpointId, payloadId }) {
@@ -998,7 +1049,9 @@ export class NearbyController {
         authDigits: '',
         isIncoming: false,
         remote: null,
-        connectWaiter: null
+        connectWaiter: null,
+        bandwidthQuality: '',
+        upgradeWaiter: null
       };
       this.endpoints.set(endpointId, ep);
     } else if (!ep.remote) {

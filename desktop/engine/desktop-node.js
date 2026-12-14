@@ -1,3 +1,4 @@
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -128,20 +129,31 @@ function getAllLocalIps() {
 
 function getPrimaryLocalIp() {
   const interfaces = os.networkInterfaces();
+  const candidates = [];
   for (const name of Object.keys(interfaces)) {
     for (const iface of interfaces[name] || []) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        return iface.address;
+      if (iface.family !== 'IPv4' || iface.internal || !iface.address) continue;
+      let score = 0;
+      const lower = name.toLowerCase();
+      if (/vethernet|wsl|hyper-v|virtual|vmware|vbox|docker|tunnel|loopback|zerotier|tailscale|hamachi/.test(lower)) {
+        score -= 100;
       }
+      if (/wi-fi|wifi|wlan|wireless/.test(lower)) score += 60;
+      else if (/ethernet|eth|en0/.test(lower)) score += 40;
+      if (iface.address.startsWith('192.168.')) score += 30;
+      else if (iface.address.startsWith('10.')) score += 20;
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(iface.address)) score += 5;
+      candidates.push({ address: iface.address, score });
     }
   }
-  return '127.0.0.1';
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.length > 0 ? candidates[0].address : '127.0.0.1';
 }
 
 class DesktopEngine {
   constructor(options = {}) {
     this.clipboardAdapter = options.clipboardAdapter || null;
-    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+    this.httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 16 });
     this.connectedPeer = null;
     this.liveClipboardEnabled = true;
     this.lastClipboardHash = null;
@@ -151,8 +163,14 @@ class DesktopEngine {
     this.stateFile = options.stateFile || path.join(os.homedir(), '.localshare-state.json');
     this.state = this.loadState();
     this.autoReconnect = this.state.autoReconnect !== false;
+    this.keepAlive = this.state.keepAlive !== false;
+    this.runInBackground = this.state.runInBackground !== false;
     // Files from paired devices are accepted without a prompt unless turned off in Settings.
     this.autoAcceptPaired = this.state.autoAcceptPaired !== false;
+    this.userDisconnected = false;
+    this.keepAliveInterval = null;
+    this.onSettingsChanged = null;
+    this.onLiveStateChanged = null;
     this.lastConnectedPeer = this.state.lastConnectedPeer || null;
     this.pairingCode = String(crypto.randomInt(100000, 1000000));
     // Per-launch secret for the local control API; only this app's own window holds it.
@@ -177,9 +195,12 @@ class DesktopEngine {
       fs.mkdirSync(this.storageDir, { recursive: true });
     }
 
+    const savedDisplayName = typeof this.state.displayName === 'string'
+      ? this.state.displayName.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 48)
+      : '';
     this.selfDevice = new DeviceInfo({
       deviceId: this.deviceId,
-      displayName: `${this.hostname} (PC)`,
+      displayName: savedDisplayName || `${this.hostname} (PC)`,
       address: this.localIp,
       port: TRANSFER_PORT,
       fingerprint: this.fingerprint,
@@ -219,7 +240,7 @@ class DesktopEngine {
       selfDevice: this.selfDevice,
       joiner: options.wifiJoiner || new WifiJoiner(),
       connect: async (peer) => {
-        this.peers.set(peer.deviceId, peer);
+        this.upsertPeerRecord(peer);
         return this.connectToLivePeer(peer);
       },
       onState: (state) => this.broadcastEvent('offline_state', state)
@@ -342,6 +363,7 @@ class DesktopEngine {
             entry.status = 'completed';
             entry.progress = 100;
             entry.bytesTransferred = entry.totalBytes;
+            entry.savedPath = file.savedPath;
             this.broadcastEvent('transfer_update', entry);
           }
           this.broadcastEvent('received_updated', {
@@ -362,19 +384,25 @@ class DesktopEngine {
           });
         },
         onLiveConnected: (peer) => {
-          this.connectedPeer = peer;
-          this.peers.set(peer.deviceId, peer);
+          this.userDisconnected = false;
+          const merged = this.upsertPeerRecord(peer) || peer;
+          this.connectedPeer = merged;
+          if (this.transferGateway) {
+            this.transferGateway.connectedPeer = merged;
+          }
           const currentText = this.getClipboardText();
           if (currentText) {
             this.lastClipboardHash = crypto.createHash('sha256').update(currentText).digest('hex');
           }
-          this.saveLastConnectedPeer(peer);
+          this.saveLastConnectedPeer(merged);
           this.broadcastEvent('live_connected', { peer: this.connectedPeer });
+          if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
         },
         onLiveDisconnected: () => {
           const wasHotspot = this.offlineSession.isHotspotPeer(this.connectedPeer);
           this.connectedPeer = null;
           this.broadcastEvent('live_disconnected', {});
+          if (this.onLiveStateChanged) this.onLiveStateChanged(null);
           if (wasHotspot) {
             this.offlineSession.end().catch((err) => logIgnored('restore Wi-Fi after phone disconnect', err));
           }
@@ -394,7 +422,7 @@ class DesktopEngine {
       this.localsendGateway = new LocalSendGateway({
         port: LOCALSEND_PORT,
         storageDir: this.storageDir,
-        alias: `${this.hostname} (PC)`,
+        alias: this.selfDevice.displayName,
         deviceType: 'desktop',
         fingerprint: this.fingerprint,
         onPeerFound: (peer) => this.handlePeerFound(peer),
@@ -405,6 +433,7 @@ class DesktopEngine {
             entry.status = 'completed';
             entry.progress = 100;
             entry.bytesTransferred = entry.totalBytes;
+            entry.savedPath = file.savedPath;
             this.broadcastEvent('transfer_update', entry);
           }
           this.broadcastEvent('received_updated', {
@@ -458,6 +487,29 @@ class DesktopEngine {
     this.discoveryInterval = setInterval(() => {
       this.scanSubnet();
     }, 12000);
+
+    // 5. Keep-alive heartbeat & seamless auto-reconnect until explicit disconnect
+    this.keepAliveInterval = setInterval(() => {
+      if (!this.keepAlive || this.userDisconnected) return;
+      if (this.connectedPeer && this.connectedPeer.address) {
+        this.httpGetFast(
+          `http://${this.connectedPeer.address}:${this.connectedPeer.port || 53318}/v1/live/ping`,
+          3000
+        ).catch((err) => logIgnored('keep-alive ping', err));
+        return;
+      }
+      if (!this.connectedPeer && this.autoReconnect && this.lastConnectedPeer) {
+        for (const peer of this.peers.values()) {
+          const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === peer.deviceId) ||
+                        (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === peer.fingerprint) ||
+                        (this.lastConnectedPeer.address && this.lastConnectedPeer.address === peer.address);
+          if (match) {
+            this.connectToLivePeer(peer).catch((err) => logIgnored('keep-alive reconnect', err));
+            break;
+          }
+        }
+      }
+    }, 10000);
 
     // eslint-disable-next-line no-console
     console.info(`=======================================================`);
@@ -646,6 +698,127 @@ class DesktopEngine {
     return token;
   }
 
+  /**
+   * Update this PC's advertised display name and persist it.
+   * @param {string} rawName
+   * @returns {string|null}
+   */
+  setDisplayName(rawName) {
+    if (typeof rawName !== 'string') return null;
+    const clean = rawName.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 48);
+    if (!clean) return null;
+    this.selfDevice.displayName = clean;
+    this.state.displayName = clean;
+    this.saveState();
+    if (this.localsendGateway) {
+      this.localsendGateway.alias = clean;
+      if (typeof this.localsendGateway.broadcastAnnouncement === 'function') {
+        this.localsendGateway.broadcastAnnouncement();
+      }
+    }
+    this.broadcastEvent('self_updated', { displayName: clean });
+    return clean;
+  }
+
+  /**
+   * Disconnect the active live peer and restore Wi-Fi if connected via offline hotspot.
+   */
+  disconnectLivePeer() {
+    this.userDisconnected = true;
+    const wasHotspot = this.offlineSession.isHotspotPeer(this.connectedPeer);
+    if (this.connectedPeer) {
+      this.remotePostJson(this.connectedPeer.address, this.connectedPeer.port, '/v1/live/disconnect', {
+        deviceId: this.selfDevice.deviceId
+      }).catch((err) => logIgnored('live disconnect notify', err));
+    }
+    this.connectedPeer = null;
+    if (this.transferGateway) {
+      this.transferGateway.connectedPeer = null;
+    }
+    this.broadcastEvent('live_disconnected', {});
+    if (this.onLiveStateChanged) this.onLiveStateChanged(null);
+    if (wasHotspot) {
+      this.offlineSession.end().catch((err) => logIgnored('restore Wi-Fi after disconnect', err));
+    }
+  }
+
+  /**
+   * Find an existing key in `this.peers` referring to the same physical device.
+   * Prevents the same phone from appearing twice (e.g. 53318 vs 53317, fingerprint vs deviceId, or manual IP).
+   * @param {{ id?: string, deviceId?: string, fingerprint?: string, address?: string }} criteria
+   * @returns {string|null}
+   */
+  findMatchingPeerKey({ id, deviceId, fingerprint, address }) {
+    if (id && this.peers.has(id)) return id;
+    const normIp = normalizeIp(address);
+    for (const [key, p] of this.peers.entries()) {
+      if (deviceId && (key === deviceId || p.deviceId === deviceId || p.rawDeviceId === deviceId)) return key;
+      if (fingerprint && p.fingerprint && p.fingerprint === fingerprint) return key;
+      if (normIp && normalizeIp(p.address) === normIp) return key;
+    }
+    return null;
+  }
+
+  /**
+   * Insert or merge a peer record (used by live connect, offline hotspot, and manual IP).
+   * @param {object} peer
+   * @returns {object|null}
+   */
+  upsertPeerRecord(peer) {
+    if (!peer) return null;
+    const peerIp = normalizeIp(peer.ip || peer.address);
+    if (!peerIp || this.isSelfRecord({ ...peer, address: peerIp })) return null;
+    const id = peer.fingerprint || peer.deviceId || `${peerIp}:${peer.port || 53318}`;
+    const matchKey = this.findMatchingPeerKey({
+      id,
+      deviceId: peer.deviceId,
+      fingerprint: peer.fingerprint,
+      address: peerIp
+    });
+    const existing = matchKey ? this.peers.get(matchKey) : null;
+    const incomingPort = Number(peer.port) || (existing ? existing.port : 53318);
+    const incomingPlatform = peer.deviceType || peer.platform || (existing ? existing.platform : 'mobile');
+    const isIncomingLocalSend = incomingPlatform === 'localsend' || incomingPort === LOCALSEND_PORT;
+    const isExistingLocalShare = Boolean(existing && existing.platform !== 'localsend' && existing.port !== LOCALSEND_PORT);
+
+    // LocalShare (53318) supports live link, remote FS, and streaming; never downgrade it to LocalSend (53317).
+    if (existing && isExistingLocalShare && isIncomingLocalSend) {
+      const merged = {
+        ...existing,
+        fingerprint: existing.fingerprint || peer.fingerprint || '',
+        rawDeviceId: existing.rawDeviceId || peer.deviceId || '',
+        lastSeen: Date.now()
+      };
+      this.peers.set(matchKey, merged);
+      return merged;
+    }
+
+    const incomingName = peer.alias || peer.displayName || '';
+    const keepExistingName = existing && existing.displayName && !existing.displayName.startsWith('Device (') &&
+      (!incomingName || incomingName.startsWith('Device ('));
+    const targetKey = matchKey && !isExistingLocalShare && !isIncomingLocalSend ? id : (matchKey || id);
+    if (matchKey && matchKey !== targetKey) {
+      this.peers.delete(matchKey);
+    }
+
+    const updated = {
+      deviceId: targetKey,
+      rawDeviceId: peer.deviceId || (existing && existing.rawDeviceId) || '',
+      displayName: keepExistingName ? existing.displayName : (incomingName || (existing && existing.displayName) || `Device (${peerIp})`),
+      address: peerIp,
+      port: incomingPort,
+      platform: incomingPlatform,
+      fingerprint: peer.fingerprint || (existing && existing.fingerprint) || '',
+      viaHotspot: Boolean(peer.viaHotspot || (existing && existing.viaHotspot)),
+      lastSeen: Date.now()
+    };
+    this.peers.set(targetKey, updated);
+    if (!existing) {
+      this.broadcastEvent('peer_found', updated);
+    }
+    return updated;
+  }
+
   handlePeerFound(peer) {
     if (!peer) return;
     const peerIp = normalizeIp(peer.ip || peer.address);
@@ -658,16 +831,41 @@ class DesktopEngine {
     }
 
     const id = peer.fingerprint || peer.deviceId || `${peerIp}:${peer.port || 53318}`;
-    const existing = this.peers.get(id);
+    const matchKey = this.findMatchingPeerKey({
+      id,
+      deviceId: peer.deviceId,
+      fingerprint: peer.fingerprint,
+      address: peerIp
+    });
+    const existing = matchKey ? this.peers.get(matchKey) : null;
     const peerName = peer.alias || peer.displayName || '';
+    const incomingPort = peer.port || 53317;
+    const incomingPlatform = peer.deviceType || peer.platform || 'mobile';
+    const isIncomingLocalSend = incomingPlatform === 'localsend' || incomingPort === LOCALSEND_PORT;
+    const isExistingLocalShare = Boolean(existing && existing.platform !== 'localsend' && existing.port !== LOCALSEND_PORT);
+
+    if (existing && isExistingLocalShare && isIncomingLocalSend) {
+      this.peers.set(matchKey, {
+        ...existing,
+        fingerprint: existing.fingerprint || peer.fingerprint || '',
+        rawDeviceId: existing.rawDeviceId || peer.deviceId || '',
+        lastSeen: Date.now()
+      });
+      return;
+    }
+
+    if (matchKey && matchKey !== id) {
+      this.peers.delete(matchKey);
+    }
 
     const updated = {
       deviceId: id,
-      displayName: peerName || `Device (${peerIp})`,
+      rawDeviceId: peer.deviceId || (existing && existing.rawDeviceId) || '',
+      displayName: peerName || (existing && existing.displayName) || `Device (${peerIp})`,
       address: peerIp,
-      port: peer.port || 53317,
-      platform: peer.deviceType || peer.platform || 'mobile',
-      fingerprint: peer.fingerprint || '',
+      port: incomingPort,
+      platform: incomingPlatform,
+      fingerprint: peer.fingerprint || (existing && existing.fingerprint) || '',
       lastSeen: Date.now()
     };
 
@@ -676,8 +874,8 @@ class DesktopEngine {
       this.broadcastEvent('peer_found', updated);
     }
 
-    if (this.autoReconnect && !this.connectedPeer && this.lastConnectedPeer) {
-      const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === updated.deviceId) ||
+    if (this.autoReconnect && this.keepAlive && !this.userDisconnected && !this.connectedPeer && this.lastConnectedPeer) {
+      const match = (this.lastConnectedPeer.deviceId && (this.lastConnectedPeer.deviceId === updated.deviceId || this.lastConnectedPeer.deviceId === updated.rawDeviceId)) ||
                     (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === updated.fingerprint);
       if (match) {
         this.connectToLivePeer(updated).catch((err) => logIgnored('auto-reconnect', err));
@@ -726,7 +924,7 @@ class DesktopEngine {
       const req = http.get({
         hostname: u.hostname,
         port: u.port,
-        path: u.pathname,
+        path: `${u.pathname}${u.search}`,
         timeout: timeoutMs
       }, (res) => {
         let body = '';
@@ -1091,10 +1289,9 @@ class DesktopEngine {
             res.end(JSON.stringify({ error: 'That address belongs to this device' }));
             return;
           }
-          this.peers.set(peer.deviceId, peer);
-          this.broadcastEvent('peer_found', peer);
+          const savedPeer = this.upsertPeerRecord(peer) || peer;
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ status: 'added', peer }));
+          res.end(JSON.stringify({ status: 'added', peer: savedPeer }));
           return;
         }
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1159,15 +1356,62 @@ class DesktopEngine {
         return;
       }
 
+      if (pathname === '/api/settings' && method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          displayName: this.selfDevice.displayName,
+          autoAcceptPaired: this.autoAcceptPaired,
+          keepAlive: this.keepAlive,
+          runInBackground: this.runInBackground
+        }));
+        return;
+      }
+
       if (pathname === '/api/settings' && method === 'POST') {
         const body = await this.readJson(req);
+        let changed = false;
+        if (body && typeof body.displayName === 'string') {
+          const updatedName = this.setDisplayName(body.displayName);
+          if (!updatedName) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Device name cannot be empty' }));
+            return;
+          }
+          changed = true;
+        }
         if (body && typeof body.autoAcceptPaired === 'boolean') {
           this.autoAcceptPaired = body.autoAcceptPaired;
           this.state.autoAcceptPaired = body.autoAcceptPaired;
+          changed = true;
+        }
+        if (body && typeof body.keepAlive === 'boolean') {
+          this.keepAlive = body.keepAlive;
+          this.state.keepAlive = body.keepAlive;
+          changed = true;
+        }
+        if (body && typeof body.runInBackground === 'boolean') {
+          this.runInBackground = body.runInBackground;
+          this.state.runInBackground = body.runInBackground;
+          changed = true;
+        }
+        if (changed) {
           this.saveState();
+          if (this.onSettingsChanged) {
+            this.onSettingsChanged({
+              displayName: this.selfDevice.displayName,
+              autoAcceptPaired: this.autoAcceptPaired,
+              keepAlive: this.keepAlive,
+              runInBackground: this.runInBackground
+            });
+          }
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ autoAcceptPaired: this.autoAcceptPaired }));
+        res.end(JSON.stringify({
+          displayName: this.selfDevice.displayName,
+          autoAcceptPaired: this.autoAcceptPaired,
+          keepAlive: this.keepAlive,
+          runInBackground: this.runInBackground
+        }));
         return;
       }
 
@@ -1246,14 +1490,15 @@ class DesktopEngine {
         const ip = url.searchParams.get('ip') || (this.connectedPeer ? this.connectedPeer.address : null);
         const port = parseInt(url.searchParams.get('port'), 10) || (this.connectedPeer ? this.connectedPeer.port : 53318);
         const type = url.searchParams.get('type') || 'photos';
-        const limit = url.searchParams.get('limit') || '60';
+        const limit = url.searchParams.get('limit') || '200';
         const offset = url.searchParams.get('offset') || '0';
         if (!ip) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/categories?type=${type}&limit=${limit}&offset=${offset}`, 3000);
+        const qs = `type=${encodeURIComponent(type)}&limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`;
+        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/categories?${qs}`, 10000);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(fast || { type, total: 0, entries: [] }));
         return;
@@ -1267,7 +1512,7 @@ class DesktopEngine {
           res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/category-counts`, 3000);
+        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/category-counts`, 10000);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(fast || {
           images: 0,
@@ -1292,7 +1537,7 @@ class DesktopEngine {
           res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/search?q=${encodeURIComponent(q)}`, 3000);
+        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/search?q=${encodeURIComponent(q)}`, 10000);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(fast || { query: q, count: 0, entries: [] }));
         return;
@@ -1426,6 +1671,7 @@ class DesktopEngine {
           clipboardSync: true
         });
         if (connectRes.statusCode === 200) {
+          this.userDisconnected = false;
           this.connectedPeer = peer;
           if (this.transferGateway) {
             this.transferGateway.connectedPeer = peer;
@@ -1438,6 +1684,7 @@ class DesktopEngine {
           }
           this.saveLastConnectedPeer(peer);
           this.broadcastEvent('live_connected', { peer: this.connectedPeer });
+          if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ connected: true, peer: this.connectedPeer }));
         } else {
@@ -1448,21 +1695,7 @@ class DesktopEngine {
       }
 
       if (pathname === '/api/live/disconnect' && method === 'POST') {
-        const wasHotspot = this.offlineSession.isHotspotPeer(this.connectedPeer);
-        if (this.connectedPeer) {
-          this.remotePostJson(this.connectedPeer.address, this.connectedPeer.port, '/v1/live/disconnect', {
-            deviceId: this.selfDevice.deviceId
-          }).catch((err) => logIgnored('live disconnect notify', err));
-        }
-        this.connectedPeer = null;
-        if (this.transferGateway) {
-          this.transferGateway.connectedPeer = null;
-        }
-        this.broadcastEvent('live_disconnected', {});
-        if (wasHotspot) {
-          // Leaving the phone's hotspot: put the PC back on its own Wi-Fi.
-          this.offlineSession.end().catch((err) => logIgnored('restore Wi-Fi after disconnect', err));
-        }
+        this.disconnectLivePeer();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ disconnected: true }));
         return;
@@ -1542,6 +1775,25 @@ class DesktopEngine {
         this.openFolder(this.storageDir);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'opened', path: this.storageDir }));
+        return;
+      }
+
+      if (pathname === '/api/received/file' && method === 'GET') {
+        const reqPath = url.searchParams.get('path') || '';
+        const target = reqPath ? path.resolve(reqPath) : '';
+        if (!target || !fsService.isPathAllowed(target, [this.storageDir]) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'File not found' }));
+          return;
+        }
+        const mime = fsService.getMimeType(target);
+        const stat = fs.statSync(target);
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': stat.size,
+          'Cache-Control': 'private, max-age=300'
+        });
+        fs.createReadStream(target).pipe(res);
         return;
       }
 
@@ -1706,7 +1958,7 @@ class DesktopEngine {
     // Always advertise the body length. Node defaults to chunked transfer-encoding
     // when it is omitted, and the Android server (as well as several third-party
     // LocalShare peers) only reads Content-Length, which truncated every request body.
-    const opts = { agent: this.httpAgent, ...options };
+    const opts = { agent: this.httpAgent, highWaterMark: 1024 * 1024, ...options };
     const isStream = body && typeof body.pipe === 'function';
     if (body && !isStream) {
       const length = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body));
@@ -1725,6 +1977,9 @@ class DesktopEngine {
           }
           resolve({ statusCode: res.statusCode, headers: res.headers, body: parsed });
         });
+      });
+      req.on('socket', (socket) => {
+        socket.setNoDelay(true);
       });
       req.on('error', reject);
       if (options.timeout) {
@@ -1747,6 +2002,7 @@ class DesktopEngine {
       id: sessionId,
       peer: peer.displayName || peer.address,
       files: fileList.map((f) => f.name),
+      localPath: fileList.length === 1 ? fileList[0].path : '',
       totalBytes: fileList.reduce((sum, f) => sum + (f.size || 0), 0),
       bytesTransferred: 0,
       progress: 0,
@@ -1872,7 +2128,7 @@ class DesktopEngine {
    * @returns {Promise<string>} SHA-256 of the whole file.
    */
   async streamFileToPeer(peer, sessionId, f, startOffset, transferEntry) {
-    const READ_BYTES = 1024 * 1024;
+    const READ_BYTES = 2 * 1024 * 1024;
     const size = fs.statSync(f.path).size;
     const offset = Math.max(0, Math.min(startOffset, size));
     const hash = crypto.createHash('sha256');
@@ -1899,6 +2155,7 @@ class DesktopEngine {
         path: '/v1/stream',
         method: 'PUT',
         agent: this.httpAgent,
+        highWaterMark: 1024 * 1024,
         timeout: 60000,
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -1921,6 +2178,10 @@ class DesktopEngine {
           resolve({ statusCode: res.statusCode, body });
         });
         res.on('error', reject);
+      });
+      req.on('socket', (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 10000);
       });
       req.on('timeout', () => req.destroy(new Error('Upload stalled for 60 seconds')));
       req.on('error', reject);
@@ -2023,7 +2284,7 @@ class DesktopEngine {
       }
       const stat = fs.statSync(f.path);
       const token = tokens[f.fileId] || '';
-      const readStream = fs.createReadStream(f.path);
+      const readStream = fs.createReadStream(f.path, { highWaterMark: 2 * 1024 * 1024 });
 
       const uploadRes = await this.httpRequest({
         hostname: peer.address,
@@ -2133,7 +2394,9 @@ class DesktopEngine {
         hostname: ip,
         port: parseInt(port, 10) || TRANSFER_PORT,
         path: `/v1/fs/download?path=${encodeURIComponent(remotePath)}`,
-        timeout: 15000
+        agent: this.httpAgent,
+        highWaterMark: 1024 * 1024,
+        timeout: 30000
       }, (res) => {
         if (res.statusCode !== 200) {
           transferEntry.status = 'failed';
@@ -2144,19 +2407,17 @@ class DesktopEngine {
         }
         const total = Number(res.headers['content-length']) || transferEntry.totalBytes;
         transferEntry.totalBytes = total;
-        const out = fs.createWriteStream(destPath);
+        const out = fs.createWriteStream(destPath, { highWaterMark: 2 * 1024 * 1024 });
         res.on('data', (chunk) => {
           transferEntry.bytesTransferred += chunk.length;
-          transferEntry.progress = total
-            ? Math.min(99, Math.round((transferEntry.bytesTransferred / total) * 100))
-            : 0;
-          this.broadcastEvent('transfer_update', transferEntry);
+          this.reportSendProgress(transferEntry);
         });
         res.pipe(out);
         out.on('finish', () => {
           transferEntry.status = 'completed';
           transferEntry.progress = 100;
           transferEntry.bytesTransferred = transferEntry.totalBytes;
+          transferEntry.savedPath = destPath;
           this.broadcastEvent('transfer_update', transferEntry);
           resolve(destPath);
         });
@@ -2165,6 +2426,10 @@ class DesktopEngine {
           this.broadcastEvent('transfer_update', transferEntry);
           reject(err);
         });
+      });
+      req.on('socket', (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 10000);
       });
       req.on('timeout', () => {
         req.destroy(new Error('Remote download timed out'));
@@ -2197,6 +2462,10 @@ class DesktopEngine {
     if (this.clipboardPollInterval) {
       clearInterval(this.clipboardPollInterval);
       this.clipboardPollInterval = null;
+    }
+    if (this.keepAliveInterval) {
+      clearInterval(this.keepAliveInterval);
+      this.keepAliveInterval = null;
     }
     if (this.httpAgent) {
       this.httpAgent.destroy();

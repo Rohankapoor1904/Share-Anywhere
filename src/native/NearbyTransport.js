@@ -6,6 +6,7 @@ import { NativeEvents } from './NativeEvents';
  * real NearbyModule (Google Nearby Connections) and HashingModule.
  */
 export const NativeNearbyTransport = {
+  supportsBandwidthUpgrade: true,
   isSupported: () => NativeBridge.nearbyIsSupported(),
   startAdvertising: (endpointInfo) => NativeBridge.nearbyStartAdvertising(endpointInfo),
   startDiscovery: () => NativeBridge.nearbyStartDiscovery(),

@@ -105,6 +105,10 @@ class LocalSendGateway {
           }
         });
       });
+      this.httpServer.on('connection', (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 10000);
+      });
       this.httpServer.on('error', (err) => {
         if (/** @type {any} */ (err).code === 'EADDRINUSE' && this.port === LOCALSEND_PORT) {
           this.port = 53327;
@@ -291,7 +295,7 @@ class LocalSendGateway {
         const fallbackName = fsService.sanitizeFileName(`${fileId}.bin`, 'upload.bin');
         const safeName = fsService.sanitizeFileName(fileMeta.fileName, fallbackName);
         const destPath = fsService.uniquePath(path.join(this.storageDir, safeName));
-        const fileStream = fs.createWriteStream(destPath, { highWaterMark: 1024 * 1024 });
+        const fileStream = fs.createWriteStream(destPath, { highWaterMark: 2 * 1024 * 1024 });
 
         req.on('error', (err) => fileStream.destroy(err));
         req.pipe(fileStream);

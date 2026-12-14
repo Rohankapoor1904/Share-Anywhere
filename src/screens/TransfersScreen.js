@@ -7,7 +7,8 @@ import {
   TextInput,
   StyleSheet,
   SafeAreaView,
-  Linking,
+  Modal,
+  Image,
   Alert
 } from 'react-native';
 import { useLocalShare } from '../engine/providers';
@@ -42,6 +43,21 @@ export default function TransfersScreen() {
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [category, setCategory] = useState('all');
+  const [previewItem, setPreviewItem] = useState(/** @type {any} */ (null));
+
+  const isApkFile = (name) => /\.(apk|xapk|apkm|apks)$/i.test(String(name || ''));
+  const isImageFile = (name) => /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(String(name || ''));
+
+  const resolveLocalFileInfo = (file) => {
+    const name = file.name || file.fileName || 'File';
+    let filePath = file.path || file.filePath || file.savedPath || (file.file && file.file.path) || '';
+    if (!filePath && name && Array.isArray(receivedFiles)) {
+      const match = receivedFiles.find((r) => r.name === name && r.path);
+      if (match) filePath = match.path;
+    }
+    const size = file.size || file.totalBytes || file.transferredBytes || 0;
+    return { name, filePath, size };
+  };
 
   const filteredTransfers = useMemo(() => {
     switch (filter) {
@@ -105,20 +121,47 @@ export default function TransfersScreen() {
   const activeTransfers = transfers.filter((t) => t.status === 'in_progress');
   const aggregateSpeed = activeTransfers.reduce((acc, t) => acc + (t.speed || 0), 0);
 
-  const handleOpenFile = async (file) => {
+  const handleOpenInApps = async (filePath, name) => {
+    if (!filePath) {
+      Alert.alert('File Not Found', `Location for ${name} is not available on this device.`);
+      return;
+    }
     try {
-      const filePath = file.path || file.filePath || '';
-      const url = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
-      const supported = await Linking.canOpenURL(url);
-      if (supported) {
-        await Linking.openURL(url);
-      } else {
-        Alert.alert('Cannot Open File', `No app available on device to open ${file.name || file.fileName}.`);
-      }
+      await NativeBridge.openLocalFile(filePath, '', true);
     } catch (err) {
-      logger.error('Failed to open received file:', err);
+      logger.error('Failed to open file with chooser:', err);
       Alert.alert('Open Error', err.message || 'Could not open file.');
     }
+  };
+
+  const handleOpenFolder = async (filePath, name) => {
+    if (!filePath) {
+      Alert.alert('Folder Not Found', `Location for ${name} is not available on this device.`);
+      return;
+    }
+    try {
+      await NativeBridge.openContainingFolder(filePath);
+    } catch (err) {
+      logger.error('Failed to open containing folder:', err);
+      Alert.alert('Folder Error', err.message || 'Could not open folder.');
+    }
+  };
+
+  const handleOpenFile = async (file, opts = {}) => {
+    const info = resolveLocalFileInfo(file);
+    if (opts && opts.previewOnly) {
+      setPreviewItem(info);
+      return;
+    }
+    if (!info.filePath) {
+      Alert.alert('File Not Found', `Could not locate ${info.name} on this device.`);
+      return;
+    }
+    if (isApkFile(info.name)) {
+      await handleOpenFolder(info.filePath, info.name);
+      return;
+    }
+    await handleOpenInApps(info.filePath, info.name);
   };
 
   const handleCopyClipToPhone = async (text) => {
@@ -403,30 +446,49 @@ export default function TransfersScreen() {
                 data={filteredFiles}
                 keyExtractor={(item) => item.sessionId || item.name}
                 contentContainerStyle={styles.listContent}
-                renderItem={({ item }) => (
-                  <GlassCard style={styles.fileCard}>
-                    <View style={styles.fileRow}>
-                      <View style={[styles.fileTypeBadge, { backgroundColor: theme.colors.primaryGlow, borderColor: 'transparent' }]}>
-                        <Icon name={fileTypeIcon(item.name)} size={18} color={theme.colors.primary} strokeWidth={2} />
-                      </View>
-                      <View style={styles.fileInfo}>
-                        <Text style={[styles.fileName, { color: theme.colors.text }]} numberOfLines={1}>
-                          {item.name}
-                        </Text>
-                        <Text style={[styles.fileMeta, { color: theme.colors.textSecondary }]}>
-                          {formatBytes(item.size)} • Verified
-                        </Text>
-                      </View>
+                renderItem={({ item }) => {
+                  const thumbUri = item.path && isImageFile(item.name)
+                    ? (item.path.startsWith('file://') ? item.path : `file://${item.path}`)
+                    : '';
+                  return (
+                    <GlassCard style={styles.fileCard}>
                       <TouchableOpacity
-                        style={[styles.openBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.cardSolid }]}
-                        onPress={() => handleOpenFile(item)}
+                        style={styles.fileRow}
+                        activeOpacity={0.75}
+                        onPress={() => handleOpenFile(item, { previewOnly: true })}
                       >
-                        <Icon name="eye" size={13} color={theme.colors.primary} strokeWidth={2.2} />
-                        <Text style={[styles.openBtnText, { color: theme.colors.primary }]}>Open</Text>
+                        {thumbUri ? (
+                          <Image
+                            source={{ uri: thumbUri }}
+                            style={[styles.fileThumb, { backgroundColor: theme.colors.fill }]}
+                            resizeMode="cover"
+                          />
+                        ) : (
+                          <View style={[styles.fileTypeBadge, { backgroundColor: theme.colors.primaryGlow, borderColor: 'transparent' }]}>
+                            <Icon name={fileTypeIcon(item.name)} size={18} color={theme.colors.primary} strokeWidth={2} />
+                          </View>
+                        )}
+                        <View style={styles.fileInfo}>
+                          <Text style={[styles.fileName, { color: theme.colors.text }]} numberOfLines={1}>
+                            {item.name}
+                          </Text>
+                          <Text style={[styles.fileMeta, { color: theme.colors.textSecondary }]}>
+                            {formatBytes(item.size)} • Verified
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={[styles.openBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.cardSolid }]}
+                          onPress={() => handleOpenFile(item)}
+                        >
+                          <Icon name={isApkFile(item.name) ? 'folder' : 'eye'} size={13} color={theme.colors.primary} strokeWidth={2.2} />
+                          <Text style={[styles.openBtnText, { color: theme.colors.primary }]}>
+                            {isApkFile(item.name) ? 'Folder' : 'Open'}
+                          </Text>
+                        </TouchableOpacity>
                       </TouchableOpacity>
-                    </View>
-                  </GlassCard>
-                )}
+                    </GlassCard>
+                  );
+                }}
                 ListEmptyComponent={
                   <EmptyState
                     title={category === 'all' ? 'No Received Files' : `No ${category} files`}
@@ -523,6 +585,103 @@ export default function TransfersScreen() {
             </>
           )}
         </View>
+
+        {/* Activity / Received File Preview Modal */}
+        <Modal
+          visible={Boolean(previewItem)}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setPreviewItem(null)}
+        >
+          <View style={styles.previewBackdrop}>
+            <View style={[styles.previewCard, { backgroundColor: theme.colors.cardSolid, borderColor: theme.colors.border }]}>
+              <View style={styles.previewHeader}>
+                <Text style={[styles.previewTitle, { color: theme.colors.text }]} numberOfLines={1}>
+                  {previewItem ? previewItem.name : ''}
+                </Text>
+                <TouchableOpacity onPress={() => setPreviewItem(null)} style={styles.previewCloseBtn}>
+                  <Icon name="close" size={18} color={theme.colors.textSecondary} strokeWidth={2.4} />
+                </TouchableOpacity>
+              </View>
+
+              {previewItem && previewItem.filePath && isImageFile(previewItem.name) ? (
+                <Image
+                  source={{ uri: previewItem.filePath.startsWith('file://') ? previewItem.filePath : `file://${previewItem.filePath}` }}
+                  style={[styles.previewImage, { backgroundColor: theme.colors.fill }]}
+                  resizeMode="contain"
+                />
+              ) : previewItem ? (
+                <View style={[styles.previewPlaceholder, { backgroundColor: theme.colors.fill }]}>
+                  <Icon name={fileTypeIcon(previewItem.name)} size={42} color={theme.colors.primary} strokeWidth={1.8} />
+                  <Text style={[styles.previewMetaText, { color: theme.colors.textSecondary }]}>
+                    {formatBytes(previewItem.size)}
+                  </Text>
+                  {previewItem.filePath ? (
+                    <Text style={[styles.previewPathText, { color: theme.colors.textMuted }]} numberOfLines={2}>
+                      {previewItem.filePath}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {previewItem ? (
+                <View style={styles.previewActions}>
+                  {isApkFile(previewItem.name) ? (
+                    <>
+                      <TouchableOpacity
+                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.primary }]}
+                        onPress={() => {
+                          const target = previewItem;
+                          setPreviewItem(null);
+                          handleOpenFolder(target.filePath, target.name);
+                        }}
+                      >
+                        <Icon name="folder" size={15} color={theme.colors.onPrimary} strokeWidth={2.2} />
+                        <Text style={[styles.previewActionText, { color: theme.colors.onPrimary }]}>Open folder</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.fill }]}
+                        onPress={() => {
+                          const target = previewItem;
+                          setPreviewItem(null);
+                          handleOpenInApps(target.filePath, target.name);
+                        }}
+                      >
+                        <Icon name="download" size={15} color={theme.colors.text} strokeWidth={2.2} />
+                        <Text style={[styles.previewActionText, { color: theme.colors.text }]}>Install / Open with</Text>
+                      </TouchableOpacity>
+                    </>
+                  ) : (
+                    <>
+                      <TouchableOpacity
+                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.primary }]}
+                        onPress={() => {
+                          const target = previewItem;
+                          setPreviewItem(null);
+                          handleOpenInApps(target.filePath, target.name);
+                        }}
+                      >
+                        <Icon name="eye" size={15} color={theme.colors.onPrimary} strokeWidth={2.2} />
+                        <Text style={[styles.previewActionText, { color: theme.colors.onPrimary }]}>Open with…</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.fill }]}
+                        onPress={() => {
+                          const target = previewItem;
+                          setPreviewItem(null);
+                          handleOpenFolder(target.filePath, target.name);
+                        }}
+                      >
+                        <Icon name="folder" size={15} color={theme.colors.text} strokeWidth={2.2} />
+                        <Text style={[styles.previewActionText, { color: theme.colors.text }]}>Open folder</Text>
+                      </TouchableOpacity>
+                    </>
+                  )}
+                </View>
+              ) : null}
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     </AmbientBackground>
   );
@@ -664,6 +823,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 10
   },
+  fileThumb: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderCurve: 'continuous',
+    marginRight: 10
+  },
   fileInfo: {
     flex: 1
   },
@@ -780,6 +946,77 @@ const styles = StyleSheet.create({
   },
   clipActionBtnText: {
     fontSize: 11,
+    fontWeight: '700'
+  },
+  previewBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20
+  },
+  previewCard: {
+    width: '100%',
+    maxWidth: 420,
+    borderRadius: 20,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    padding: 16
+  },
+  previewHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12
+  },
+  previewTitle: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '700',
+    marginRight: 10
+  },
+  previewCloseBtn: {
+    padding: 4
+  },
+  previewImage: {
+    width: '100%',
+    height: 280,
+    borderRadius: 12
+  },
+  previewPlaceholder: {
+    width: '100%',
+    paddingVertical: 28,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8
+  },
+  previewMetaText: {
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  previewPathText: {
+    fontSize: 11,
+    textAlign: 'center'
+  },
+  previewActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 14
+  },
+  previewActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: 12,
+    borderCurve: 'continuous'
+  },
+  previewActionText: {
+    fontSize: 13,
     fontWeight: '700'
   }
 });

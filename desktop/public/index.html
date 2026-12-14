@@ -51,6 +51,11 @@
             <span class="op-profile-name" id="op-profile-username">This PC</span>
             <span class="op-profile-sub" id="self-name">Local Device</span>
           </div>
+          <button class="op-profile-edit-btn" id="btn-edit-profile-name" title="Rename this PC" aria-label="Rename this PC">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+            </svg>
+          </button>
         </div>
 
         <!-- Navigation Sections -->
@@ -88,6 +93,14 @@
                   </span>
                   <span class="op-subnav-label">Clipboard</span>
                   <span class="op-tag-active" id="op-clip-tag">On</span>
+                </button>
+                <button class="op-subnav-item op-subnav-disconnect" id="btn-sidebar-disconnect" type="button" title="Disconnect this device">
+                  <span class="op-subnav-icon">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
+                    </svg>
+                  </span>
+                  <span class="op-subnav-label">Disconnect</span>
                 </button>
               </div>
             </div>
@@ -293,6 +306,12 @@
               <h2 class="op-canvas-title" id="files-view-title">Recent files</h2>
             </div>
             <div class="op-canvas-actions">
+              <button class="op-action-pill op-action-danger" id="btn-canvas-disconnect" type="button" title="Disconnect">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
+                </svg>
+                <span>Disconnect</span>
+              </button>
               <button class="op-action-pill" id="btn-header-transfers">
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/>
@@ -353,6 +372,11 @@
             <button class="op-path-up-btn" id="btn-hero-path-up">&larr; Up</button>
             <span class="op-path-text" id="hero-path-text">/</span>
             <button class="op-path-refresh-btn" id="btn-hero-path-refresh">Reload</button>
+          </div>
+
+          <!-- Restricted Phone Storage Access Notice -->
+          <div class="op-access-notice" id="op-access-notice" style="display: none;">
+            <span class="op-access-notice-text" id="op-access-notice-text"></span>
           </div>
 
           <!-- Date-Grouped Gallery Container -->
@@ -428,9 +452,17 @@
                 <h2 class="op-canvas-title">Clipboard</h2>
                 <span class="op-badge-live">Syncing</span>
               </div>
-              <button id="btn-hero-clip" class="op-btn-secondary">
-                <span id="btn-hero-clip-text">Pause sync</span>
-              </button>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <button id="btn-hero-clip" class="op-btn-secondary">
+                  <span id="btn-hero-clip-text">Pause sync</span>
+                </button>
+                <button id="btn-clipboard-disconnect" class="op-action-pill op-action-danger" type="button">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
+                  </svg>
+                  <span>Disconnect</span>
+                </button>
+              </div>
             </div>
 
             <!-- Quick Send Text to Phone Box -->
@@ -651,6 +683,25 @@
             </div>
           </div>
 
+          <div class="op-card-box" style="margin-bottom: 20px;">
+            <h3 style="font-size: 14px; margin-bottom: 2px;">Connection &amp; Background</h3>
+            <p style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px;">Control how your phone connection stays active while using this PC.</p>
+            <label class="op-setting-row" for="chk-keep-alive">
+              <span class="op-setting-text">
+                <span class="op-setting-label">Keep connection alive</span>
+                <span class="op-setting-desc">Keep your phone and PC connected automatically until either side disconnects.</span>
+              </span>
+              <input type="checkbox" id="chk-keep-alive" class="op-switch" checked />
+            </label>
+            <label class="op-setting-row" for="chk-run-in-background" style="margin-top: 10px;">
+              <span class="op-setting-text">
+                <span class="op-setting-label">Run in background when closed</span>
+                <span class="op-setting-desc">Closing this window minimizes Share Anywhere to the system tray instead of stopping it.</span>
+              </span>
+              <input type="checkbox" id="chk-run-in-background" class="op-switch" checked />
+            </label>
+          </div>
+
           <div class="op-card-box">
             <h3 style="font-size: 14px; margin-bottom: 2px;">Paired devices</h3>
             <p style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px;">These devices reconnect without asking again. Forget one to require approval next time.</p>
@@ -669,7 +720,14 @@
           <div class="op-card-box">
             <h3 style="font-size: 14px; margin-bottom: 4px;">This PC</h3>
             <div class="info-table">
-              <div class="info-row"><span>Name</span><strong id="info-hostname">...</strong></div>
+              <div class="info-row">
+                <span>Device name</span>
+                <div class="op-rename-row">
+                  <input type="text" id="input-device-name" class="form-input op-rename-input" maxlength="48" placeholder="PC name" />
+                  <button type="button" id="btn-save-device-name" class="op-btn-primary op-btn-sm">Save</button>
+                  <strong id="info-hostname" style="display: none;">...</strong>
+                </div>
+              </div>
               <div class="info-row"><span>IP address</span><strong id="info-ip">...</strong></div>
               <div class="info-row"><span>Transfer port</span><strong>53318</strong></div>
               <div class="info-row"><span>LocalSend port</span><strong>53317</strong></div>

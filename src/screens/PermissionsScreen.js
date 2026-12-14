@@ -17,6 +17,7 @@ import {
   openLocationSettings
 } from '../utils/permissions';
 import { defaultLogger } from '../utils/logger';
+import { NativeBridge } from '../native/NativeBridge';
 
 export default function PermissionsScreen({ navigation }) {
   const { theme } = useTheme();
@@ -50,6 +51,17 @@ export default function PermissionsScreen({ navigation }) {
 
   const handleGrantStorage = async () => {
     await requestDiscoveryPermissions();
+    if (Platform.OS === 'android' && Number(Platform.Version) >= 30) {
+      const granted = await NativeBridge.hasAllFilesAccess().catch(() => false);
+      if (!granted) {
+        await NativeBridge.requestAllFilesAccess().catch((err) =>
+          defaultLogger.warn('Request all-files access failed:', err.message)
+        );
+      }
+      const after = await NativeBridge.hasAllFilesAccess().catch(() => false);
+      setStorageGranted(Boolean(after));
+      return;
+    }
     setStorageGranted(true);
   };
 

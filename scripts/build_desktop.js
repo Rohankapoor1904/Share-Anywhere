@@ -1,11 +1,13 @@
 const fs = require('fs');
 const path = require('path');
 const packager = require('electron-packager');
+const { generateIcons } = require('./generate_icons');
 
 async function buildDesktop() {
   const rootDir = path.resolve(__dirname, '..');
   const stageDir = path.join(rootDir, '.desktop-stage');
   const distDir = path.join(rootDir, 'dist');
+  const { icoPath } = generateIcons();
 
   // eslint-disable-next-line no-console
   console.info('[1/4] Preparing Desktop App staging directory...');
@@ -48,6 +50,7 @@ async function buildDesktop() {
     asar: true,
     prune: true,
     appVersion: '1.2.84',
+    icon: icoPath,
     win32metadata: {
       CompanyName: 'Rohan Kapoor',
       FileDescription: 'LocalShare Desktop — Direct LAN File Sharing',

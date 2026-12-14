@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.webkit.MimeTypeMap
@@ -24,11 +25,14 @@ import com.rohan.localshare.storage.ClipboardSyncState
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -36,14 +40,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.ThumbnailUtils
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.StatFs
 import android.provider.MediaStore
+import android.util.Log
 import android.util.LruCache
 
 /**
@@ -87,6 +94,40 @@ class TransferServerModule(
     private var lastClipboardHash: String = ""
     private var connectedPeer: JSONObject? = null
     private val thumbnailCache = LruCache<String, ByteArray>(10 * 1024 * 1024)
+    private val activeTransferLockCount = AtomicInteger(0)
+    private val wifiLock: WifiManager.WifiLock? by lazy {
+        try {
+            val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm?.createWifiLock(mode, "LocalShare:ServerTransferLock")?.apply {
+                setReferenceCounted(false)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun acquireWifiLock() {
+        if (activeTransferLockCount.incrementAndGet() == 1) {
+            try {
+                wifiLock?.let { if (!it.isHeld) it.acquire() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun releaseWifiLock() {
+        if (activeTransferLockCount.decrementAndGet() <= 0) {
+            activeTransferLockCount.set(0)
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {}
+        }
+    }
 
     init {
         receivedDir = resolveReceivedDir(reactContext)
@@ -128,7 +169,12 @@ class TransferServerModule(
         }
 
         try {
-            serverSocket = ServerSocket(port)
+            // Configure SO_RCVBUF before bind() so the kernel advertises a large RFC 1323 TCP window.
+            serverSocket = ServerSocket().apply {
+                reuseAddress = true
+                receiveBufferSize = 1024 * 1024
+                bind(InetSocketAddress(port))
+            }
             isRunning = true
 
             threadPool.execute {
@@ -340,10 +386,20 @@ class TransferServerModule(
                 "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
                 "Connection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.UTF_8))
-        BufferedInputStream(FileInputStream(target)).use { input ->
-            input.copyTo(output)
+        acquireWifiLock()
+        try {
+            BufferedInputStream(FileInputStream(target), 256 * 1024).use { input ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r == -1) break
+                    output.write(buf, 0, r)
+                }
+            }
+            output.flush()
+        } finally {
+            releaseWifiLock()
         }
-        output.flush()
     }
 
     private fun serveThumbnail(output: OutputStream, filePath: String) {
@@ -417,117 +473,406 @@ class TransferServerModule(
         }
     }
 
-    private fun queryMediaCategories(type: String, limit: Int, offset: Int): JSONObject {
-        val results = mutableListOf<File>()
-        val exts: Set<String>? = when (type) {
-            "photos", "images" -> setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
-            "videos" -> setOf("mp4", "mkv", "webm", "mov", "avi", "3gp")
-            "audio" -> setOf("mp3", "wav", "ogg", "m4a", "flac", "aac")
-            "documents" -> setOf("pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json")
-            "archives" -> setOf("zip", "rar", "7z", "tar", "gz", "bz2")
-            "apks" -> setOf("apk", "xapk")
-            else -> null
-        }
+    private data class IndexedMediaEntry(
+        val name: String,
+        val path: String,
+        val size: Long,
+        val lastModified: Long,
+        val mimeType: String
+    )
 
-        val searchDirs = when (type) {
-            "photos", "images" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            )
-            "videos" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-            )
-            "audio" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
-            )
-            "downloads", "apks", "archives" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            )
-            "documents" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            )
-            "whatsapp" -> listOf(
-                File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media"),
-                File(Environment.getExternalStorageDirectory(), "WhatsApp/Media")
-            )
-            "bluetooth" -> listOf(
-                File(Environment.getExternalStorageDirectory(), "Bluetooth"),
-                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Bluetooth")
-            )
-            "recent" -> listOf(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            )
-            else -> listOf(Environment.getExternalStorageDirectory())
+    private fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
         }
+    }
+
+    private fun whatsappDirectories(storageRoot: File?): List<File> {
+        if (storageRoot == null) return emptyList()
+        return listOf(
+            File(storageRoot, "Android/media/com.whatsapp/WhatsApp/Media"),
+            File(storageRoot, "WhatsApp/Media"),
+            File(storageRoot, "Android/media/com.whatsapp.w4b/WhatsApp Business/Media"),
+            File(storageRoot, "WhatsApp Business/Media")
+        )
+    }
+
+    private fun bluetoothDirectories(storageRoot: File?, downloadsDir: File?): List<File> {
+        val list = mutableListOf<File>()
+        if (storageRoot != null) list.add(File(storageRoot, "Bluetooth"))
+        if (downloadsDir != null) list.add(File(downloadsDir, "Bluetooth"))
+        return list
+    }
+
+    private fun queryMediaStoreEntries(
+        uri: Uri,
+        target: MutableMap<String, IndexedMediaEntry>,
+        extFilter: Set<String>? = null,
+        pathPredicate: ((String) -> Boolean)? = null,
+        maxRows: Int = 10000
+    ) {
+        val projection = arrayOf(
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE
+        )
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        } else {
+            null
+        }
+        try {
+            reactApplicationContext.contentResolver.query(
+                uri,
+                projection,
+                selection,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                if (dataCol < 0) return
+                var count = 0
+                while (cursor.moveToNext() && count < maxRows) {
+                    val filePath = cursor.getString(dataCol) ?: continue
+                    if (filePath.isEmpty()) continue
+                    if (pathPredicate != null && !pathPredicate(filePath)) continue
+                    val file = File(filePath)
+                    if (!file.exists() || !file.isFile || !file.canRead() || file.name.startsWith(".")) continue
+                    val ext = file.extension.lowercase()
+                    if (extFilter != null && !extFilter.contains(ext)) continue
+                    val absPath = file.absolutePath
+                    if (!target.containsKey(absPath)) {
+                        val modSec = if (modCol >= 0) cursor.getLong(modCol) else 0L
+                        val lastMod = if (modSec > 0L) maxOf(modSec * 1000L, file.lastModified()) else file.lastModified()
+                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                        target[absPath] = IndexedMediaEntry(
+                            name = file.name,
+                            path = absPath,
+                            size = file.length(),
+                            lastModified = lastMod,
+                            mimeType = if (!mime.isNullOrEmpty()) mime else mimeTypeFor(file)
+                        )
+                    }
+                    count++
+                }
+            }
+        } catch (e: SecurityException) {
+            Log.w("TransferServerModule", "MediaStore permission missing for $uri: ${e.message}")
+        } catch (e: Exception) {
+            Log.w("TransferServerModule", "MediaStore query failed for $uri: ${e.message}")
+        }
+    }
+
+    private fun walkDirectoryTree(
+        rootDir: File?,
+        maxDepth: Int,
+        respectNomedia: Boolean,
+        maxCollect: Int,
+        target: MutableMap<String, IndexedMediaEntry>,
+        visitedDirs: MutableSet<String>,
+        extFilter: Set<String>? = null
+    ) {
+        if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory) return
 
         fun walk(dir: File, depth: Int) {
-            if (depth > 3 || results.size >= 120) return
+            if (depth > maxDepth || target.size >= maxCollect) return
+            val dirPath = dir.absolutePath
+            if (!visitedDirs.add(dirPath)) return
+            if (respectNomedia && MediaCategoryClassifier.hasNomediaMarker(dir)) return
             val files = dir.listFiles() ?: return
             for (f in files) {
+                if (target.size >= maxCollect) break
                 if (f.name.startsWith(".")) continue
                 if (f.isDirectory) {
-                    walk(f, depth + 1)
-                } else if (f.isFile) {
+                    if (!MediaCategoryClassifier.shouldSkipDirectory(f.name, f.absolutePath)) {
+                        walk(f, depth + 1)
+                    }
+                } else if (f.isFile && f.canRead()) {
                     val ext = f.extension.lowercase()
-                    if (exts == null || exts.contains(ext)) {
-                        results.add(f)
+                    if (extFilter == null || extFilter.contains(ext)) {
+                        val absPath = f.absolutePath
+                        if (!target.containsKey(absPath)) {
+                            target[absPath] = IndexedMediaEntry(
+                                name = f.name,
+                                path = absPath,
+                                size = f.length(),
+                                lastModified = f.lastModified(),
+                                mimeType = mimeTypeFor(f)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        for (d in searchDirs) {
-            if (d != null && d.exists() && d.isDirectory) {
-                walk(d, 0)
+        walk(rootDir, 0)
+    }
+
+    private fun queryMediaCategories(rawType: String, limit: Int, offset: Int): JSONObject {
+        val type = MediaCategoryClassifier.normalizeType(rawType)
+        val clampedLimit = limit.coerceIn(1, 1000)
+        val clampedOffset = offset.coerceAtLeast(0)
+        val collected = LinkedHashMap<String, IndexedMediaEntry>()
+        val visitedDirs = HashSet<String>()
+        val allFilesAccess = hasAllFilesAccess()
+
+        val storageRoot = Environment.getExternalStorageDirectory()
+        val dcimDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val whatsappDirs = whatsappDirectories(storageRoot)
+        val bluetoothDirs = bluetoothDirectories(storageRoot, downloadsDir)
+
+        when (type) {
+            "images" -> {
+                queryMediaStoreEntries(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 15000)
+                val dirs = listOfNotNull(dcimDir, picturesDir, downloadsDir)
+                for (d in dirs) {
+                    walkDirectoryTree(d, 6, true, 15000, collected, visitedDirs, MediaCategoryClassifier.IMAGE_EXTS)
+                }
+            }
+            "videos" -> {
+                queryMediaStoreEntries(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 10000)
+                val dirs = listOfNotNull(dcimDir, moviesDir, picturesDir, downloadsDir)
+                for (d in dirs) {
+                    walkDirectoryTree(d, 6, true, 10000, collected, visitedDirs, MediaCategoryClassifier.VIDEO_EXTS)
+                }
+            }
+            "audio" -> {
+                queryMediaStoreEntries(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 10000)
+                val dirs = listOfNotNull(
+                    musicDir,
+                    downloadsDir,
+                    storageRoot?.let { File(it, "Recordings") },
+                    storageRoot?.let { File(it, "Audiobooks") },
+                    storageRoot?.let { File(it, "Podcasts") },
+                    storageRoot?.let { File(it, "Ringtones") }
+                )
+                for (d in dirs) {
+                    walkDirectoryTree(d, 6, true, 10000, collected, visitedDirs, MediaCategoryClassifier.AUDIO_EXTS)
+                }
+            }
+            "documents", "archives", "apks" -> {
+                val exts = MediaCategoryClassifier.extensionsFor(type)
+                if (allFilesAccess && storageRoot != null) {
+                    walkDirectoryTree(storageRoot, 8, false, 10000, collected, visitedDirs, exts)
+                } else {
+                    val dirs = listOfNotNull(downloadsDir, documentsDir) + whatsappDirs + bluetoothDirs
+                    for (d in dirs) {
+                        walkDirectoryTree(d, 6, false, 10000, collected, visitedDirs, exts)
+                    }
+                    queryMediaStoreEntries(
+                        MediaStore.Files.getContentUri("external"),
+                        collected,
+                        extFilter = exts,
+                        maxRows = 10000
+                    )
+                }
+            }
+            "whatsapp" -> {
+                for (d in whatsappDirs) {
+                    walkDirectoryTree(d, 6, false, 10000, collected, visitedDirs, null)
+                }
+                queryMediaStoreEntries(
+                    MediaStore.Files.getContentUri("external"),
+                    collected,
+                    pathPredicate = { MediaCategoryClassifier.isWhatsAppPath(it) },
+                    maxRows = 10000
+                )
+            }
+            "bluetooth" -> {
+                for (d in bluetoothDirs) {
+                    walkDirectoryTree(d, 6, false, 10000, collected, visitedDirs, null)
+                }
+            }
+            "downloads" -> {
+                walkDirectoryTree(downloadsDir, 6, false, 10000, collected, visitedDirs, null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    queryMediaStoreEntries(MediaStore.Downloads.EXTERNAL_CONTENT_URI, collected, maxRows = 10000)
+                }
+            }
+            "recent" -> {
+                queryMediaStoreEntries(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 300)
+                queryMediaStoreEntries(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 150)
+                queryMediaStoreEntries(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, collected, maxRows = 150)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    queryMediaStoreEntries(MediaStore.Downloads.EXTERNAL_CONTENT_URI, collected, maxRows = 150)
+                }
+                val dirs = listOfNotNull(downloadsDir, documentsDir, dcimDir, picturesDir) + whatsappDirs + bluetoothDirs
+                for (d in dirs) {
+                    walkDirectoryTree(d, 5, false, collected.size + 300, collected, visitedDirs, null)
+                }
+            }
+            else -> {
+                if (storageRoot != null) {
+                    walkDirectoryTree(storageRoot, 6, false, 5000, collected, visitedDirs, null)
+                }
             }
         }
 
-        results.sortByDescending { it.lastModified() }
-        val total = results.size
-        val paged = results.drop(offset).take(limit)
+        val sorted = collected.values.sortedByDescending { it.lastModified }
+        val total = sorted.size
+        val paged = sorted.drop(clampedOffset).take(clampedLimit)
 
         val entriesArr = JSONArray()
-        for (f in paged) {
+        for (item in paged) {
             entriesArr.put(JSONObject().apply {
-                put("name", f.name)
-                put("path", f.absolutePath)
+                put("name", item.name)
+                put("path", item.path)
                 put("isDirectory", false)
-                put("size", f.length())
-                put("lastModified", f.lastModified())
-                put("mimeType", mimeTypeFor(f))
+                put("size", item.size)
+                put("lastModified", item.lastModified)
+                put("mimeType", item.mimeType)
             })
         }
 
         return JSONObject().apply {
-            put("type", type)
+            put("type", rawType)
             put("total", total)
-            put("offset", offset)
-            put("limit", limit)
+            put("offset", clampedOffset)
+            put("limit", clampedLimit)
+            put("hasAllFilesAccess", allFilesAccess)
             put("entries", entriesArr)
         }
     }
 
     private fun queryCategoryCounts(): JSONObject {
-        val categories = listOf("images", "videos", "audio", "documents", "archives", "apks", "whatsapp", "downloads", "bluetooth")
-        val counts = JSONObject()
-        for (cat in categories) {
-            try {
-                val catResult = queryMediaCategories(cat, 1, 0)
-                counts.put(cat, catResult.optInt("total", 0))
-            } catch (e: Exception) {
-                counts.put(cat, 0)
+        val allFilesAccess = hasAllFilesAccess()
+        val storageRoot = Environment.getExternalStorageDirectory()
+        val dcimDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val whatsappDirs = whatsappDirectories(storageRoot)
+        val bluetoothDirs = bluetoothDirectories(storageRoot, downloadsDir)
+
+        val imagePaths = HashSet<String>()
+        val videoPaths = HashSet<String>()
+        val audioPaths = HashSet<String>()
+        val documentPaths = HashSet<String>()
+        val archivePaths = HashSet<String>()
+        val apkPaths = HashSet<String>()
+        val whatsappPaths = HashSet<String>()
+        val downloadPaths = HashSet<String>()
+        val bluetoothPaths = HashSet<String>()
+
+        fun collectMediaStorePaths(uri: Uri, dest: MutableSet<String>, extFilter: Set<String>? = null) {
+            val tmp = LinkedHashMap<String, IndexedMediaEntry>()
+            queryMediaStoreEntries(uri, tmp, extFilter = extFilter, maxRows = 25000)
+            dest.addAll(tmp.keys)
+        }
+
+        collectMediaStorePaths(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, imagePaths)
+        collectMediaStorePaths(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, videoPaths)
+        collectMediaStorePaths(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, audioPaths)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            collectMediaStorePaths(MediaStore.Downloads.EXTERNAL_CONTENT_URI, downloadPaths)
+        }
+
+        val downloadsPathStr = downloadsDir?.absolutePath
+        val mediaDirsSet = listOfNotNull(dcimDir, picturesDir, moviesDir, musicDir, downloadsDir)
+            .map { it.absolutePath.replace('\\', '/').lowercase() }
+
+        fun classifyFile(file: File, inNomedia: Boolean) {
+            val absPath = file.absolutePath
+            val ext = file.extension.lowercase()
+            if (!inNomedia) {
+                val normLower = absPath.replace('\\', '/').lowercase()
+                val inMediaDir = mediaDirsSet.any { normLower.startsWith("$it/") }
+                if (inMediaDir) {
+                    if (MediaCategoryClassifier.IMAGE_EXTS.contains(ext)) imagePaths.add(absPath)
+                    else if (MediaCategoryClassifier.VIDEO_EXTS.contains(ext)) videoPaths.add(absPath)
+                    else if (MediaCategoryClassifier.AUDIO_EXTS.contains(ext)) audioPaths.add(absPath)
+                }
+            }
+            if (MediaCategoryClassifier.DOCUMENT_EXTS.contains(ext)) documentPaths.add(absPath)
+            else if (MediaCategoryClassifier.ARCHIVE_EXTS.contains(ext)) archivePaths.add(absPath)
+            else if (MediaCategoryClassifier.APK_EXTS.contains(ext)) apkPaths.add(absPath)
+
+            if (MediaCategoryClassifier.isWhatsAppPath(absPath)) whatsappPaths.add(absPath)
+            if (MediaCategoryClassifier.isUnderDirectory(absPath, downloadsPathStr)) downloadPaths.add(absPath)
+            if (MediaCategoryClassifier.isBluetoothPath(absPath)) bluetoothPaths.add(absPath)
+        }
+
+        val visitedDirs = HashSet<String>()
+        var walkedCount = 0
+        val maxWalkCount = 25000
+
+        fun singlePassWalk(dir: File?, depth: Int, maxDepth: Int, inNomedia: Boolean) {
+            if (dir == null || depth > maxDepth || walkedCount >= maxWalkCount) return
+            if (!dir.exists() || !dir.isDirectory) return
+            if (!visitedDirs.add(dir.absolutePath)) return
+            val dirNomedia = inNomedia || MediaCategoryClassifier.hasNomediaMarker(dir)
+            val files = dir.listFiles() ?: return
+            for (f in files) {
+                if (walkedCount >= maxWalkCount) break
+                if (f.name.startsWith(".")) continue
+                if (f.isDirectory) {
+                    if (!MediaCategoryClassifier.shouldSkipDirectory(f.name, f.absolutePath)) {
+                        singlePassWalk(f, depth + 1, maxDepth, dirNomedia)
+                    }
+                } else if (f.isFile && f.canRead()) {
+                    walkedCount++
+                    classifyFile(f, dirNomedia)
+                }
             }
         }
-        return counts
+
+        if (allFilesAccess && storageRoot != null) {
+            singlePassWalk(storageRoot, 0, 8, false)
+        } else {
+            val dirsToScan = listOfNotNull(
+                dcimDir,
+                picturesDir,
+                moviesDir,
+                musicDir,
+                downloadsDir,
+                documentsDir,
+                storageRoot?.let { File(it, "Recordings") }
+            ) + whatsappDirs + bluetoothDirs
+            for (d in dirsToScan) {
+                singlePassWalk(d, 0, 6, false)
+            }
+            val mediaFilesMap = LinkedHashMap<String, IndexedMediaEntry>()
+            queryMediaStoreEntries(MediaStore.Files.getContentUri("external"), mediaFilesMap, maxRows = 15000)
+            for (entry in mediaFilesMap.values) {
+                val f = File(entry.path)
+                val ext = f.extension.lowercase()
+                if (MediaCategoryClassifier.DOCUMENT_EXTS.contains(ext)) documentPaths.add(entry.path)
+                else if (MediaCategoryClassifier.ARCHIVE_EXTS.contains(ext)) archivePaths.add(entry.path)
+                else if (MediaCategoryClassifier.APK_EXTS.contains(ext)) apkPaths.add(entry.path)
+                if (MediaCategoryClassifier.isWhatsAppPath(entry.path)) whatsappPaths.add(entry.path)
+            }
+        }
+
+        return JSONObject().apply {
+            put("images", imagePaths.size)
+            put("videos", videoPaths.size)
+            put("audio", audioPaths.size)
+            put("documents", documentPaths.size)
+            put("archives", archivePaths.size)
+            put("apks", apkPaths.size)
+            put("whatsapp", whatsappPaths.size)
+            put("downloads", downloadPaths.size)
+            put("bluetooth", bluetoothPaths.size)
+            put("hasAllFilesAccess", allFilesAccess)
+        }
     }
 
     private fun searchFsFiles(query: String): JSONObject {
-        val results = mutableListOf<File>()
-        if (query.isEmpty()) {
+        val collected = LinkedHashMap<String, IndexedMediaEntry>()
+        if (query.trim().isEmpty()) {
             return JSONObject().apply {
                 put("query", query)
                 put("count", 0)
@@ -535,49 +880,77 @@ class TransferServerModule(
             }
         }
         val q = query.lowercase().trim()
-        val searchDirs = listOf(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-        )
+        val storageRoot = Environment.getExternalStorageDirectory()
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val dcimDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
 
-        fun walk(dir: File, depth: Int) {
-            if (depth > 4 || results.size >= 50) return
+        val visitedDirs = HashSet<String>()
+        val maxResults = 200
+
+        fun walk(dir: File?, depth: Int, maxDepth: Int) {
+            if (dir == null || depth > maxDepth || collected.size >= maxResults) return
+            if (!dir.exists() || !dir.isDirectory) return
+            if (!visitedDirs.add(dir.absolutePath)) return
             val files = dir.listFiles() ?: return
             for (f in files) {
+                if (collected.size >= maxResults) break
                 if (f.name.startsWith(".")) continue
                 if (f.isDirectory) {
-                    walk(f, depth + 1)
-                } else if (f.isFile && f.name.lowercase().contains(q)) {
-                    results.add(f)
-                    if (results.size >= 50) return
+                    if (!MediaCategoryClassifier.shouldSkipDirectory(f.name, f.absolutePath)) {
+                        walk(f, depth + 1, maxDepth)
+                    }
+                } else if (f.isFile && f.canRead() && f.name.lowercase().contains(q)) {
+                    val absPath = f.absolutePath
+                    if (!collected.containsKey(absPath)) {
+                        collected[absPath] = IndexedMediaEntry(
+                            name = f.name,
+                            path = absPath,
+                            size = f.length(),
+                            lastModified = f.lastModified(),
+                            mimeType = mimeTypeFor(f)
+                        )
+                    }
                 }
             }
         }
 
-        for (d in searchDirs) {
-            if (d != null && d.exists() && d.isDirectory) {
-                walk(d, 0)
+        if (hasAllFilesAccess() && storageRoot != null) {
+            walk(storageRoot, 0, 7)
+        } else {
+            val searchDirs = listOfNotNull(
+                downloadsDir, documentsDir, dcimDir, picturesDir, moviesDir, musicDir
+            ) + whatsappDirectories(storageRoot) + bluetoothDirectories(storageRoot, downloadsDir)
+            for (d in searchDirs) {
+                walk(d, 0, 6)
             }
+            queryMediaStoreEntries(
+                MediaStore.Files.getContentUri("external"),
+                collected,
+                pathPredicate = { File(it).name.lowercase().contains(q) },
+                maxRows = maxResults
+            )
         }
 
-        results.sortByDescending { it.lastModified() }
+        val sorted = collected.values.sortedByDescending { it.lastModified }.take(maxResults)
         val entriesArr = JSONArray()
-        for (f in results) {
+        for (item in sorted) {
             entriesArr.put(JSONObject().apply {
-                put("name", f.name)
-                put("path", f.absolutePath)
+                put("name", item.name)
+                put("path", item.path)
                 put("isDirectory", false)
-                put("size", f.length())
-                put("lastModified", f.lastModified())
-                put("mimeType", mimeTypeFor(f))
+                put("size", item.size)
+                put("lastModified", item.lastModified)
+                put("mimeType", item.mimeType)
             })
         }
 
         return JSONObject().apply {
             put("query", query)
-            put("count", results.size)
+            put("count", sorted.size)
             put("entries", entriesArr)
         }
     }
@@ -665,10 +1038,10 @@ class TransferServerModule(
     private fun handleClient(clientSocket: Socket) {
         try {
             clientSocket.tcpNoDelay = true
-            clientSocket.receiveBufferSize = 256 * 1024
-            clientSocket.sendBufferSize = 256 * 1024
+            clientSocket.receiveBufferSize = 1024 * 1024
+            clientSocket.sendBufferSize = 1024 * 1024
             clientSocket.use { s ->
-                val input = s.getInputStream()
+                val input = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val output = s.getOutputStream()
 
                 val requestLine = readHeaderLine(input) ?: return
@@ -882,20 +1255,56 @@ class TransferServerModule(
                             val digestKey = "$sessionId:$fileId"
                             streamDigests.remove(digestKey)
                             val digest = if (offset == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
-                            val buffer = ByteArray(1024 * 1024)
+                            val buffer = ByteArray(512 * 1024)
                             var received = 0L
-                            java.io.RandomAccessFile(partFile, "rw").use { raf ->
-                                raf.setLength(offset)
-                                raf.seek(offset)
-                                while (received < contentLengthLong) {
-                                    val toRead = minOf(buffer.size.toLong(), contentLengthLong - received).toInt()
-                                    val r = input.read(buffer, 0, toRead)
-                                    if (r == -1) break
-                                    raf.write(buffer, 0, r)
-                                    digest?.update(buffer, 0, r)
-                                    received += r
-                                    emitReceiveProgress(sessionId, fileId, offset + received, false)
+                            acquireWifiLock()
+                            try {
+                                if (offset == 0L) {
+                                    BufferedOutputStream(FileOutputStream(partFile, false), 512 * 1024).use { bos ->
+                                        while (received < contentLengthLong) {
+                                            val toRead = minOf(buffer.size.toLong(), contentLengthLong - received).toInt()
+                                            val r = input.read(buffer, 0, toRead)
+                                            if (r == -1) break
+                                            bos.write(buffer, 0, r)
+                                            digest?.update(buffer, 0, r)
+                                            received += r
+                                            emitReceiveProgress(sessionId, fileId, received, false)
+                                        }
+                                        bos.flush()
+                                    }
+                                } else {
+                                    val stageBuf = ByteArray(512 * 1024)
+                                    var stagePos = 0
+                                    java.io.RandomAccessFile(partFile, "rw").use { raf ->
+                                        raf.setLength(offset)
+                                        raf.seek(offset)
+                                        while (received < contentLengthLong) {
+                                            val toRead = minOf(buffer.size.toLong(), contentLengthLong - received).toInt()
+                                            val r = input.read(buffer, 0, toRead)
+                                            if (r == -1) break
+                                            digest?.update(buffer, 0, r)
+                                            if (stagePos + r > stageBuf.size) {
+                                                if (stagePos > 0) {
+                                                    raf.write(stageBuf, 0, stagePos)
+                                                    stagePos = 0
+                                                }
+                                            }
+                                            if (r >= stageBuf.size) {
+                                                raf.write(buffer, 0, r)
+                                            } else {
+                                                System.arraycopy(buffer, 0, stageBuf, stagePos, r)
+                                                stagePos += r
+                                            }
+                                            received += r
+                                            emitReceiveProgress(sessionId, fileId, offset + received, false)
+                                        }
+                                        if (stagePos > 0) {
+                                            raf.write(stageBuf, 0, stagePos)
+                                        }
+                                    }
                                 }
+                            } finally {
+                                releaseWifiLock()
                             }
                             // Sender disconnected: keep the partial file so the next session resumes from it.
                             if (received < contentLengthLong) return
@@ -1072,10 +1481,20 @@ class TransferServerModule(
                                     "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
                                     "Connection: close\r\n\r\n"
                             output.write(header.toByteArray(Charsets.UTF_8))
-                            BufferedInputStream(FileInputStream(target)).use { input ->
-                                input.copyTo(output)
+                            acquireWifiLock()
+                            try {
+                                BufferedInputStream(FileInputStream(target), 256 * 1024).use { fileIn ->
+                                    val buf = ByteArray(256 * 1024)
+                                    while (true) {
+                                        val r = fileIn.read(buf)
+                                        if (r == -1) break
+                                        output.write(buf, 0, r)
+                                    }
+                                }
+                                output.flush()
+                            } finally {
+                                releaseWifiLock()
                             }
-                            output.flush()
                         }
                     }
 
@@ -1180,8 +1599,11 @@ class TransferServerModule(
                         val bodyStr = String(readBody(), Charsets.UTF_8)
                         val body = JSONObject(bodyStr)
                         var resolvedAddress = body.optString("address", "")
-                        val socketRemote = s.inetAddress?.hostAddress?.removePrefix("/") ?: ""
-                        if (resolvedAddress.isEmpty() || resolvedAddress == "127.0.0.1" || resolvedAddress == "0.0.0.0") {
+                        val socketRemote = s.inetAddress?.hostAddress?.removePrefix("/")?.substringBefore('%') ?: ""
+                        if (socketRemote.isNotEmpty() && socketRemote != "127.0.0.1" && socketRemote != "::1" && socketRemote != "0.0.0.0") {
+                            resolvedAddress = socketRemote
+                            body.put("address", resolvedAddress)
+                        } else if (resolvedAddress.isEmpty() || resolvedAddress == "127.0.0.1" || resolvedAddress == "0.0.0.0") {
                             resolvedAddress = if (socketRemote.isNotEmpty()) socketRemote else "127.0.0.1"
                             body.put("address", resolvedAddress)
                         }

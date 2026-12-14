@@ -7,7 +7,7 @@
 - **Contract**: Anti-Fake Contract (§3) enforced. No mock data in app, no stubbed native modules, no swallowed errors, no fake progress, real sockets/tests only.
 
 ## Current State
-- **Status**: ALL PHASES COMPLETE, OFFLINE SHARING (NEARBY + PC BLE/HOTSPOT) BUILT & VERIFIED, ZERO MOCKS, ZERO DEAD UI, 21/21 UNIT TEST SUITES (164/164 TESTS) PASSING, 9/9 INTEGRATION TEST SUITES (63/63 TESTS) PASSING, 12/12 ANDROID JUNIT TESTS PASSING, ZERO LINT WARNINGS/ERRORS, ZERO TS ERRORS.
+- **Status**: ALL PHASES COMPLETE, OFFLINE SHARING (NEARBY + PC BLE/HOTSPOT) BUILT & VERIFIED, ZERO MOCKS, ZERO DEAD UI, 21/21 UNIT TEST SUITES (170/170 TESTS) PASSING, 9/9 INTEGRATION TEST SUITES (67/67 TESTS) PASSING, ANDROID JUNIT TESTS PASSING, ZERO LINT WARNINGS/ERRORS, ZERO TS ERRORS.
 - **Offline Sharing: PC without Wi-Fi (2026-11-25)** (see `docs/architecture/offline-sharing.md` §2):
   - Phone `OfflinePcModule.kt` runs a BLE GATT bootstrap (ECDH P-256 → 6-digit code → AES-GCM credentials) and starts a Local-Only Hotspot.
   - The PC renderer uses Web Bluetooth; the engine (`offline-bootstrap.js`, `offline-session.js`, `wifi-join.js` netsh) joins the hotspot and opens the normal live link. The Wi-Fi is restored on disconnect or shutdown.
@@ -109,9 +109,9 @@
   - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (31.85 MB, SHA256: `1FB671C72B3DF2FE222A43DC2886E09630C9C3061E085A339275C571FE4D23AF`)
   - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (83.56 MB, SHA256: `7830CE998E1E385F8D8F1310F6916F4652B8A24268D9CB65D18C6311003DED09`)
 - **Test Suite**:
-  - Unit Tests: 164/164 passing across 21 suites (`npm test`).
-  - Integration Tests: 63/63 passing across 9 suites on real sockets (`npm run test:integration`).
-  - Android JUnit Tests: 12/12 passing (`./gradlew :app:testDebugUnitTest`, incl. `BootstrapCryptoTest` 7/7).
+  - Unit Tests: 165/165 passing across 21 suites (`npm test`).
+  - Integration Tests: 66/66 passing across 9 suites on real sockets (`npm run test:integration`).
+  - Android JUnit Tests: 17/17 passing (`./gradlew :app:testDebugUnitTest`, incl. `BootstrapCryptoTest` 7/7 and `MediaCategoryClassifierTest` 5/5).
   - Linter: ESLint passing with 0 warnings and 0 errors (`npm run lint`).
   - Type-Check: TypeScript checkJs passing with 0 errors (`npm run type-check`).
   - Anti-Fake Audit: 0 forbidden markers, 0 swallowed errors, 0 skipped/todo tests.

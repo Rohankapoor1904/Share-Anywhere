@@ -148,6 +148,7 @@ export class ReceiveController {
       fileName,
       totalBytes: totalBytes || fileSize,
       transferredBytes: totalBytes || fileSize,
+      filePath: savedPath,
       status: 'completed',
       direction: 'receive',
       file: {

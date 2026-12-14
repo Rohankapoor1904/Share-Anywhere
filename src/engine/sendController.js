@@ -465,20 +465,25 @@ export class SendController {
         const uploadUrl = `${baseUrl}/api/localsend/v2/upload?sessionId=${remoteSessionId}&fileId=${fileId}&token=${token}`;
 
         const sourceFile = files.find((f) => f.name === fileMeta.fileName) || files[0];
-        const bodyBytes = /** @type {any} */ (await readFileChunk(sourceFile, 0, fileMeta.size));
+        const sourceUri = sourceFile.path || sourceFile.uri || sourceFile.id || '';
+        if (NativeBridge.isAvailable() && sourceUri && typeof NativeBridge.uploadFilePost === 'function') {
+          await NativeBridge.uploadFilePost(uploadUrl, sourceUri, fileMeta.size);
+        } else {
+          const bodyBytes = /** @type {any} */ (await readFileChunk(sourceFile, 0, fileMeta.size));
 
-        const uploadRes = await fetch(uploadUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': String(fileMeta.size)
-          },
-          body: bodyBytes,
-          signal: abortController.signal
-        });
+          const uploadRes = await fetch(uploadUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(fileMeta.size)
+            },
+            body: bodyBytes,
+            signal: abortController.signal
+          });
 
-        if (!uploadRes.ok) {
-          throw new Error(`LocalSend upload failed for ${fileMeta.fileName}: HTTP ${uploadRes.status}`);
+          if (!uploadRes.ok) {
+            throw new Error(`LocalSend upload failed for ${fileMeta.fileName}: HTTP ${uploadRes.status}`);
+          }
         }
       }
 

@@ -47,12 +47,14 @@ function fileIconName(entry) {
 /** Tabs: id is the screen's key, type is what /v1/fs/categories expects. */
 const CATEGORIES = [
   { id: 'recent', type: 'recent', label: 'Recent', icon: 'activity', empty: 'No recent files' },
+  { id: 'storage', type: null, label: 'All files', icon: 'folder', empty: 'Empty folder' },
   { id: 'photos', type: 'photos', label: 'Photos', icon: 'image', empty: 'No photos' },
   { id: 'videos', type: 'videos', label: 'Videos', icon: 'video', empty: 'No videos' },
   { id: 'audio', type: 'audio', label: 'Music', icon: 'audio', empty: 'No music or audio' },
   { id: 'docs', type: 'documents', label: 'Docs', icon: 'document', empty: 'No documents' },
-  { id: 'downloads', type: 'downloads', label: 'Downloads', icon: 'download', empty: 'Downloads is empty' },
-  { id: 'storage', type: null, label: 'All files', icon: 'folder', empty: 'Empty folder' }
+  { id: 'archives', type: 'archives', label: 'Archives', icon: 'archive', empty: 'No archives' },
+  { id: 'apks', type: 'apks', label: 'APKs', icon: 'file', empty: 'No APKs' },
+  { id: 'downloads', type: 'downloads', label: 'Downloads', icon: 'download', empty: 'Downloads is empty' }
 ];
 
 /**
@@ -263,11 +265,11 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
   useEffect(() => {
     if (!targetPeer) return;
     if (activeCategory === 'storage') {
-      loadStorage(currentPath || '');
+      loadStorage('__ROOT__');
     } else {
       loadCategory(activeCategory);
     }
-  }, [targetPeer, activeCategory, loadStorage, loadCategory, currentPath]);
+  }, [targetPeer, activeCategory, loadStorage, loadCategory]);
 
   const handleRefresh = () => {
     setSelectedMap({});
@@ -287,6 +289,8 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
   const handleOpenEntry = (entry) => {
     if (entry.isDirectory) {
       loadStorage(entry.path);
+    } else {
+      handlePreview(entry);
     }
   };
 
@@ -564,7 +568,6 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
               }
             }}
             onLongPress={() => toggleSelectItem(item)}
-            disabled={!item.isDirectory && !isSelectMode}
           >
             <View style={[styles.entryGlyph, { backgroundColor: theme.colors.primaryGlow, borderColor: 'transparent' }]}>
               <Icon name={fileIconName(item)} size={18} color={theme.colors.primary} strokeWidth={1.9} />

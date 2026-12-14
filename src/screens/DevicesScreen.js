@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,16 @@ import {
   TextInput,
   Modal,
   StyleSheet,
-  ActivityIndicator
+  ActivityIndicator,
+  AppState,
+  Platform,
+  PermissionsAndroid,
+  Linking
 } from 'react-native';
 import QRCode from 'react-native-qrcode-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalShare } from '../engine/providers';
+import { NativeBridge } from '../native/NativeBridge';
 import { useTheme } from '../theme';
 import PeerCard from '../components/PeerCard';
 import OfflinePcSheet from '../components/OfflinePcSheet';
@@ -47,6 +52,10 @@ let CameraComponent = null;
 let useCameraDeviceHook = (_pos) => null;
 /** @type {any} */
 let useCodeScannerHook = (_opts) => null;
+/** @type {any} */
+let useCameraPermissionHook = () => ({ hasPermission: false, requestPermission: async () => false });
+/** @type {any} */
+let getCameraDeviceFn = null;
 
 try {
   // eslint-disable-next-line global-require
@@ -54,6 +63,8 @@ try {
   CameraComponent = VC.Camera;
   useCameraDeviceHook = VC.useCameraDevice;
   useCodeScannerHook = VC.useCodeScanner;
+  useCameraPermissionHook = VC.useCameraPermission;
+  getCameraDeviceFn = VC.getCameraDevice;
 } catch (err) {
   defaultLogger.info('Camera module unavailable; QR scanning disabled:', err);
 }
@@ -241,8 +252,165 @@ export default function DevicesScreen({ navigation }) {
   const [manualFingerprint, setManualFingerprint] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [offlinePcVisible, setOfflinePcVisible] = useState(false);
+  const [allFilesGranted, setAllFilesGranted] = useState(true);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return undefined;
+    let active = true;
+    const refreshAccess = () => {
+      NativeBridge.hasAllFilesAccess()
+        .then((granted) => {
+          if (active) setAllFilesGranted(granted !== false);
+        })
+        .catch((err) => defaultLogger.debug('All-files access check failed:', err.message));
+    };
+    refreshAccess();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refreshAccess();
+    });
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
+
+  const handleGrantAllFiles = async () => {
+    try {
+      await NativeBridge.requestAllFilesAccess();
+    } catch (err) {
+      defaultLogger.warn('Failed opening all-files access settings:', err.message);
+    }
+  };
 
   const cameraDevice = useCameraDeviceHook ? useCameraDeviceHook('back') : null;
+  const {
+    hasPermission: visionHasCameraPermission,
+    requestPermission: requestVisionCameraPermission
+  } = useCameraPermissionHook();
+  const [androidCameraGranted, setAndroidCameraGranted] = useState(Platform.OS !== 'android');
+  const [cameraPermBlocked, setCameraPermBlocked] = useState(false);
+  const [fallbackCameraDevice, setFallbackCameraDevice] = useState(/** @type {any} */ (null));
+  const [resolvingCamera, setResolvingCamera] = useState(false);
+  const [cameraRuntimeError, setCameraRuntimeError] = useState('');
+
+  const isCameraGranted = Boolean(visionHasCameraPermission || androidCameraGranted);
+  const resolvedCameraDevice = cameraDevice || fallbackCameraDevice;
+
+  const syncCameraPermission = useCallback(async () => {
+    if (Platform.OS === 'android') {
+      try {
+        const granted = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.CAMERA);
+        setAndroidCameraGranted(Boolean(granted));
+        if (granted) {
+          setCameraPermBlocked(false);
+          return true;
+        }
+      } catch (err) {
+        defaultLogger.debug('Android camera permission check failed:', err.message);
+      }
+    }
+    if (CameraComponent && typeof CameraComponent.getCameraPermissionStatus === 'function') {
+      try {
+        const status = CameraComponent.getCameraPermissionStatus();
+        const granted = status === 'granted';
+        if (granted) {
+          setAndroidCameraGranted(true);
+          setCameraPermBlocked(false);
+        }
+        return granted;
+      } catch (err) {
+        defaultLogger.debug('VisionCamera permission check failed:', err.message);
+      }
+    }
+    return false;
+  }, []);
+
+  const resolveBackCameraDevice = useCallback(async () => {
+    if (cameraDevice) return cameraDevice;
+    setResolvingCamera(true);
+    try {
+      if (CameraComponent && typeof CameraComponent.getAvailableCameraDevices === 'function') {
+        const devices = CameraComponent.getAvailableCameraDevices();
+        if (Array.isArray(devices) && devices.length > 0) {
+          const picked = getCameraDeviceFn ? (getCameraDeviceFn(devices, 'back') || devices[0]) : devices[0];
+          if (picked) {
+            setFallbackCameraDevice(picked);
+            return picked;
+          }
+        }
+      }
+      if (Platform.OS === 'android') {
+        const camId = await NativeBridge.getBackCameraId();
+        if (camId) {
+          const fallback = { id: String(camId), position: 'back' };
+          setFallbackCameraDevice(fallback);
+          return fallback;
+        }
+      }
+    } catch (err) {
+      defaultLogger.warn('Failed resolving back camera device:', err.message);
+    } finally {
+      setResolvingCamera(false);
+    }
+    return null;
+  }, [cameraDevice]);
+
+  const requestCameraAccess = useCallback(async () => {
+    setCameraRuntimeError('');
+    try {
+      if (Platform.OS === 'android') {
+        const result = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA, {
+          title: 'Camera Permission',
+          message: 'LocalShare needs camera access to scan the QR code shown on your PC.',
+          buttonPositive: 'Allow',
+          buttonNegative: 'Cancel'
+        });
+        const granted = result === PermissionsAndroid.RESULTS.GRANTED;
+        setAndroidCameraGranted(granted);
+        setCameraPermBlocked(result === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN);
+        if (granted) {
+          await resolveBackCameraDevice();
+        }
+        return granted;
+      }
+      if (requestVisionCameraPermission) {
+        const granted = await requestVisionCameraPermission();
+        setCameraPermBlocked(!granted);
+        if (granted) {
+          await resolveBackCameraDevice();
+        }
+        return Boolean(granted);
+      }
+    } catch (err) {
+      defaultLogger.warn('Camera permission request failed:', err.message);
+    }
+    return false;
+  }, [requestVisionCameraPermission, resolveBackCameraDevice]);
+
+  const openScanner = useCallback(async (promptForCamera = true) => {
+    setCameraRuntimeError('');
+    setScannerModalVisible(true);
+    const alreadyGranted = await syncCameraPermission();
+    if (alreadyGranted || visionHasCameraPermission) {
+      await resolveBackCameraDevice();
+    } else if (promptForCamera) {
+      await requestCameraAccess();
+    }
+  }, [syncCameraPermission, visionHasCameraPermission, resolveBackCameraDevice, requestCameraAccess]);
+
+  useEffect(() => {
+    syncCameraPermission();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        syncCameraPermission().then((granted) => {
+          if (granted && scannerModalVisible) {
+            resolveBackCameraDevice();
+          }
+        });
+      }
+    });
+    return () => sub.remove();
+  }, [syncCameraPermission, scannerModalVisible, resolveBackCameraDevice]);
 
   /**
    * Connect and tell the user, in plain words, when it fails.
@@ -454,14 +622,14 @@ export default function DevicesScreen({ navigation }) {
       <Button
         label="Scan QR code"
         icon="scan"
-        onPress={() => setScannerModalVisible(true)}
+        onPress={() => openScanner(true)}
         style={styles.heroButton}
         testID="scan-qr-button"
       />
       <Button
         label="Enter code instead"
         variant="plain"
-        onPress={() => setScannerModalVisible(true)}
+        onPress={() => openScanner(false)}
         style={styles.heroSecondary}
       />
     </GlassCard>
@@ -490,6 +658,32 @@ export default function DevicesScreen({ navigation }) {
       </View>
 
       {connectionCard}
+
+      {Platform.OS === 'android' && !allFilesGranted ? (
+        <GlassCard style={styles.accessBanner}>
+          <View style={styles.accessBannerRow}>
+            <View style={[styles.accessBannerIcon, { backgroundColor: theme.colors.warningGlow }]}>
+              <Icon name="folder" size={18} color={theme.colors.warning} strokeWidth={2} />
+            </View>
+            <View style={styles.accessBannerText}>
+              <Text style={[styles.accessBannerTitle, { color: theme.colors.text }]}>
+                Allow all files access
+              </Text>
+              <Text style={[styles.accessBannerSub, { color: theme.colors.textSecondary }]}>
+                Lets your connected PC browse Documents, APKs, Archives, and WhatsApp files.
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[styles.smallPill, { backgroundColor: theme.colors.primary }]}
+              onPress={handleGrantAllFiles}
+              accessibilityRole="button"
+              accessibilityLabel="Allow all files access"
+            >
+              <Text style={[styles.smallPillText, { color: theme.colors.onPrimary }]}>Allow</Text>
+            </TouchableOpacity>
+          </View>
+        </GlassCard>
+      ) : null}
 
       <View style={styles.sectionRow}>
         <View style={styles.sectionTitleRow}>
@@ -632,13 +826,69 @@ export default function DevicesScreen({ navigation }) {
         title="Connect to your PC"
         subtitle="Scan the QR code in Share Anywhere on your computer."
       >
-        {CameraComponent && cameraDevice ? (
+        {!CameraComponent ? (
+          <View style={[styles.cameraFallback, { backgroundColor: theme.colors.fill }]}>
+            <Icon name="scan" size={28} color={theme.colors.textMuted} strokeWidth={1.7} />
+            <Text style={[styles.cameraFallbackText, { color: theme.colors.textSecondary }]}>
+              Camera isn't available on this device. Enter the code shown on your PC instead.
+            </Text>
+          </View>
+        ) : !isCameraGranted ? (
+          <View style={[styles.cameraFallback, { backgroundColor: theme.colors.fill }]}>
+            <Icon name="scan" size={28} color={theme.colors.textMuted} strokeWidth={1.7} />
+            <Text style={[styles.cameraFallbackText, { color: theme.colors.textSecondary }]}>
+              {cameraPermBlocked
+                ? 'Camera permission is disabled. Allow camera access in Settings to scan your PC QR code.'
+                : 'Allow camera access to scan the QR code shown on your PC.'}
+            </Text>
+            <View style={styles.cameraFallbackActions}>
+              {cameraPermBlocked ? (
+                <Button
+                  label="Open Settings"
+                  variant="primary"
+                  onPress={() => Linking.openSettings()}
+                  style={styles.cameraFallbackBtn}
+                />
+              ) : (
+                <Button
+                  label="Enable camera"
+                  variant="primary"
+                  onPress={requestCameraAccess}
+                  style={styles.cameraFallbackBtn}
+                />
+              )}
+            </View>
+          </View>
+        ) : cameraRuntimeError ? (
+          <View style={[styles.cameraFallback, { backgroundColor: theme.colors.fill }]}>
+            <Icon name="scan" size={28} color={theme.colors.textMuted} strokeWidth={1.7} />
+            <Text style={[styles.cameraFallbackText, { color: theme.colors.textSecondary }]}>
+              Couldn't start camera: {cameraRuntimeError}
+            </Text>
+            <View style={styles.cameraFallbackActions}>
+              <Button
+                label="Try again"
+                variant="secondary"
+                onPress={() => {
+                  setCameraRuntimeError('');
+                  resolveBackCameraDevice();
+                }}
+                style={styles.cameraFallbackBtn}
+              />
+            </View>
+          </View>
+        ) : resolvedCameraDevice ? (
           <View style={styles.viewfinder}>
             <CameraComponent
               style={StyleSheet.absoluteFill}
-              device={cameraDevice}
-              isActive={scannerModalVisible}
+              device={resolvedCameraDevice}
+              isActive={scannerModalVisible && isCameraGranted}
               codeScanner={codeScanner}
+              onError={(err) => {
+                const msg = err && err.message ? err.message : 'Camera error';
+                defaultLogger.warn('VisionCamera runtime error:', msg);
+                setCameraRuntimeError(msg);
+              }}
             />
             <View style={styles.viewfinderFrame} pointerEvents="none">
               <View style={[styles.corner, styles.cornerTL]} />
@@ -647,11 +897,18 @@ export default function DevicesScreen({ navigation }) {
               <View style={[styles.corner, styles.cornerBR]} />
             </View>
           </View>
+        ) : resolvingCamera ? (
+          <View style={[styles.cameraFallback, { backgroundColor: theme.colors.fill }]}>
+            <ActivityIndicator size="small" color={theme.colors.textMuted} />
+            <Text style={[styles.cameraFallbackText, { color: theme.colors.textSecondary }]}>
+              Starting camera…
+            </Text>
+          </View>
         ) : (
           <View style={[styles.cameraFallback, { backgroundColor: theme.colors.fill }]}>
             <Icon name="scan" size={28} color={theme.colors.textMuted} strokeWidth={1.7} />
             <Text style={[styles.cameraFallbackText, { color: theme.colors.textSecondary }]}>
-              Camera isn't available. Enter the code shown on your PC instead.
+              No camera found on this device. Enter the code shown on your PC instead.
             </Text>
           </View>
         )}
@@ -965,6 +1222,36 @@ const styles = StyleSheet.create({
   sectionSpinner: {
     marginLeft: 2
   },
+  accessBanner: {
+    marginBottom: 14,
+    padding: 14
+  },
+  accessBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12
+  },
+  accessBannerIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderCurve: 'continuous',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  accessBannerText: {
+    flex: 1,
+    minWidth: 0
+  },
+  accessBannerTitle: {
+    fontSize: 14,
+    fontWeight: '600'
+  },
+  accessBannerSub: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    marginTop: 2
+  },
   segmented: {
     flexDirection: 'row',
     padding: 3,
@@ -1117,6 +1404,15 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     textAlign: 'center'
+  },
+  cameraFallbackActions: {
+    marginTop: 4,
+    flexDirection: 'row',
+    gap: 10
+  },
+  cameraFallbackBtn: {
+    height: 40,
+    paddingHorizontal: 18
   },
   orRow: {
     flexDirection: 'row',

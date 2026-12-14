@@ -22,7 +22,10 @@ const peerTokens = new Map();
 function peerKeys(peer) {
   const keys = [];
   if (peer.deviceId) keys.push(`id:${peer.deviceId}`);
-  if (peer.address) keys.push(`addr:${peer.address}:${peer.port || 53318}`);
+  if (peer.address) {
+    keys.push(`addr:${peer.address}:${peer.port || 53318}`);
+    keys.push(`ip:${peer.address}`);
+  }
   return keys;
 }
 

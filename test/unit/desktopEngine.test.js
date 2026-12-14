@@ -1,11 +1,21 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { DesktopEngine } = require('../../desktop/engine/desktop-node');
 
 describe('DesktopEngine Self-Discovery Filter Tests (§8)', () => {
   let engine;
+  let tmpDir;
 
   beforeEach(() => {
-    engine = new DesktopEngine();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-desk-unit-'));
+    engine = new DesktopEngine({ stateFile: path.join(tmpDir, 'state.json') });
     engine.peers.clear();
+  });
+
+  afterEach(async () => {
+    if (engine) await engine.stop();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   test('isSelfPeer identifies own fingerprint regardless of address', () => {
@@ -94,5 +104,54 @@ describe('DesktopEngine Self-Discovery Filter Tests (§8)', () => {
     expect(peer.address).toBe('10.99.99.99');
     expect(peer.displayName).toBe('Pixel (Android)');
     expect(events.some((e) => e.type === 'peer_found')).toBe(true);
+  });
+
+  test('deduplicates same device across LocalShare (53318), LocalSend (53317), and live connect', () => {
+    engine.handlePeerFound({
+      deviceId: 'ls-android-77',
+      displayName: 'Pixel 8',
+      address: '10.99.99.50',
+      port: 53318,
+      platform: 'android',
+      fingerprint: 'FP-PIXEL-8'
+    });
+    expect(engine.peers.size).toBe(1);
+
+    // LocalSend multicast sighting of the same IP/fingerprint must not create a second entry or downgrade port
+    engine.handlePeerFound({
+      deviceId: '10.99.99.50',
+      alias: 'Pixel 8',
+      address: '10.99.99.50',
+      port: 53317,
+      platform: 'localsend',
+      fingerprint: 'FP-PIXEL-8'
+    });
+    expect(engine.peers.size).toBe(1);
+    const [only] = Array.from(engine.peers.values());
+    expect(only.port).toBe(53318);
+    expect(only.platform).toBe('android');
+
+    // Live connect without fingerprint must update the existing entry instead of creating a duplicate
+    engine.upsertPeerRecord({
+      deviceId: 'ls-android-77',
+      displayName: 'Pixel 8',
+      address: '10.99.99.50',
+      port: 53318,
+      platform: 'android'
+    });
+    expect(engine.peers.size).toBe(1);
+  });
+
+  test('setDisplayName updates selfDevice and rejects blank names', () => {
+    expect(engine.setDisplayName('   ')).toBeNull();
+    expect(engine.setDisplayName('  Rohan Studio PC  ')).toBe('Rohan Studio PC');
+    expect(engine.selfDevice.displayName).toBe('Rohan Studio PC');
+  });
+
+  test('disconnectLivePeer clears connectedPeer and sets userDisconnected', () => {
+    engine.connectedPeer = { deviceId: 'ph-1', address: '10.0.0.2', port: 53318 };
+    engine.disconnectLivePeer();
+    expect(engine.connectedPeer).toBeNull();
+    expect(engine.userDisconnected).toBe(true);
   });
 });

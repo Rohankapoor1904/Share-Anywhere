@@ -13,7 +13,7 @@ import { NativeBridge } from '../native/NativeBridge';
 import { NativeEvents } from '../native/NativeEvents';
 import { NativeNearbyTransport } from '../native/NearbyTransport';
 import { NativePcBootstrapTransport } from '../native/PcBootstrapTransport';
-import { generateDeviceName } from '../utils/deviceName';
+import { generateDeviceName, sanitizeDeviceName } from '../utils/deviceName';
 import { requestDiscoveryPermissions, ensureNotificationPermission } from '../utils/permissions';
 import {
   kDefaultPort,
@@ -72,6 +72,18 @@ function isLocalAddress(ip, localAddresses) {
   if (!value) return false;
   if (value === '127.0.0.1' || value === '::1' || value === 'localhost') return true;
   return localAddresses.some((address) => normalizeIp(address) === value);
+}
+
+function isMacAddress(value) {
+  return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(String(value || '').trim());
+}
+
+function isLinkLocalIpv6(value) {
+  return /^fe80:/i.test(normalizeIp(value));
+}
+
+function isSyntheticPeerId(id) {
+  return /^(manual-|localsend-|ls-\d)/i.test(String(id || ''));
 }
 
 export class LocalShareNode {
@@ -210,6 +222,42 @@ export class LocalShareNode {
 
   getSelfDevice() {
     return this.selfDevice;
+  }
+
+  /**
+   * Update this device's display name, persist it, and re-advertise on active channels.
+   * @param {string} rawName
+   * @returns {Promise<string>}
+   */
+  async setDisplayName(rawName) {
+    const cleanName = sanitizeDeviceName(rawName);
+    this.selfDevice.displayName = cleanName;
+    try {
+      await AsyncStorage.setItem('@localshare:device_identity', JSON.stringify({
+        deviceId: this.selfDevice.deviceId,
+        displayName: cleanName
+      }));
+    } catch (err) {
+      logger.warn('Failed saving device displayName:', err);
+    }
+    if (NativeBridge.isAvailable()) {
+      NativeBridge.updateDeviceInfo({
+        deviceId: this.selfDevice.deviceId,
+        displayName: cleanName,
+        platform: this.selfDevice.platform
+      });
+      if (this.discovering) {
+        NativeBridge.registerMdns(this.selfDevice.port, {
+          deviceId: this.selfDevice.deviceId,
+          displayName: cleanName,
+          fingerprint: this.selfDevice.fingerprint,
+          platform: this.selfDevice.platform,
+          port: String(this.selfDevice.port)
+        }).catch((err) => logger.warn('Failed refreshing mDNS name:', err.message));
+      }
+    }
+    this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
+    return cleanName;
   }
 
   getPeers() {
@@ -354,8 +402,15 @@ export class LocalShareNode {
 
     if (AppState && typeof AppState.addEventListener === 'function') {
       this.appStateSub = AppState.addEventListener('change', (nextState) => {
-        if (nextState === 'active' && NativeBridge.isAvailable()) {
-          NativeBridge.checkClipboardOnActive();
+        if (nextState === 'active') {
+          if (NativeBridge.isAvailable()) {
+            NativeBridge.checkClipboardOnActive();
+          }
+          if (this.connectedPeer) {
+            this._pingConnectedPeer(this.connectedPeer).catch((err) => {
+              logger.debug('Resume ping failed:', err.message);
+            });
+          }
         }
       });
     }
@@ -878,17 +933,67 @@ export class LocalShareNode {
       return;
     }
 
-    const existing = this.peerMap.get(rawPeer.deviceId);
+    // BLE beacons advertise a Bluetooth MAC address, not an IP. Refresh an existing
+    // peer's timestamp when matched, and never create a duplicate/unroutable card.
+    if (rawPeer.discoveryChannel === 'ble' || rawPeer.platform === 'ble') {
+      for (const [id, peer] of this.peerMap.entries()) {
+        if (id === rawPeer.deviceId || id.slice(0, 20) === rawPeer.deviceId) {
+          peer.lastSeen = Date.now();
+          return;
+        }
+      }
+      return;
+    }
+
+    // Deduplicate across discovery channels (mDNS vs subnet vs manual vs LocalSend)
+    let existingKey = this.peerMap.has(rawPeer.deviceId) ? rawPeer.deviceId : null;
+    if (!existingKey) {
+      for (const [key, peer] of this.peerMap.entries()) {
+        if (rawPeer.fingerprint && peer.fingerprint && rawPeer.fingerprint === peer.fingerprint) {
+          existingKey = key;
+          break;
+        }
+        const existingIp = normalizeIp(peer.address);
+        if (peerAddress && !isMacAddress(peerAddress) && existingIp && existingIp === peerAddress) {
+          existingKey = key;
+          break;
+        }
+      }
+    }
+
+    const existing = existingKey ? this.peerMap.get(existingKey) : null;
+    let targetKey = rawPeer.deviceId;
+    let replacedKey = null;
+
+    if (existing && existingKey && existingKey !== rawPeer.deviceId) {
+      const existingIsLocalShare = existing.platform !== 'localsend' && !isSyntheticPeerId(existingKey);
+      const incomingIsLocalSendOrManual = rawPeer.platform === 'localsend' || isSyntheticPeerId(rawPeer.deviceId);
+      if (existingIsLocalShare && incomingIsLocalSendOrManual) {
+        targetKey = existingKey;
+      } else {
+        replacedKey = existingKey;
+      }
+    }
 
     // Transport merge rule: a phone reachable on LAN keeps LAN routing (tested path, resumable),
     // and a Nearby sighting only records the endpoint as a fallback. A LAN sighting of a
     // Nearby-only peer upgrades it to LAN and keeps the endpoint.
-    let patch = rawPeer;
+    let patch = { ...rawPeer, deviceId: targetKey };
+    if (existing && targetKey === existingKey && existing.platform !== 'localsend' && rawPeer.platform === 'localsend') {
+      patch = {
+        deviceId: existingKey,
+        ...(rawPeer.fingerprint && !existing.fingerprint ? { fingerprint: rawPeer.fingerprint } : {})
+      };
+    }
+    if (existing && existing.address && !isLinkLocalIpv6(existing.address) && isLinkLocalIpv6(rawPeer.address)) {
+      patch.address = existing.address;
+    }
+
     let refreshLastSeen = true;
     if (rawPeer.transport === 'nearby') {
       if (existing && existing.transport !== 'nearby') {
         patch = {
-          deviceId: rawPeer.deviceId,
+          deviceId: targetKey,
           endpointId: rawPeer.endpointId,
           ...(rawPeer.fingerprint && !existing.fingerprint ? { fingerprint: rawPeer.fingerprint } : {})
         };
@@ -896,18 +1001,25 @@ export class LocalShareNode {
         refreshLastSeen = false;
       }
     } else if (existing && existing.transport === 'nearby') {
-      patch = { ...rawPeer, transport: 'lan' };
+      patch = { ...patch, transport: 'lan' };
     }
 
     const updated = new DeviceInfo({
       ...(existing ? existing.toJSON() : {}),
       ...patch,
+      deviceId: targetKey,
       lastSeen: refreshLastSeen || !existing ? Date.now() : existing.lastSeen
     });
 
-    this.peerMap.set(rawPeer.deviceId, updated);
+    if (replacedKey) {
+      const oldPeer = this.peerMap.get(replacedKey);
+      this.peerMap.delete(replacedKey);
+      if (oldPeer) this.events.emit(EngineEventType.PEER_LOST, oldPeer);
+    }
 
-    if (existing) {
+    this.peerMap.set(targetKey, updated);
+
+    if (existing && !replacedKey) {
       this.events.emit(EngineEventType.PEER_UPDATED, updated);
     } else {
       this.events.emit(EngineEventType.PEER_FOUND, updated);
@@ -1046,6 +1158,7 @@ export class LocalShareNode {
         pairingCode: peer.pairingCode || undefined,
         deviceId: this.selfDevice.deviceId,
         displayName: this.selfDevice.displayName,
+        fingerprint: this.selfDevice.fingerprint,
         address: this.selfDevice.address,
         port: this.selfDevice.port,
         platform: this.selfDevice.platform,
@@ -1116,34 +1229,39 @@ export class LocalShareNode {
     this.events.emit('LIVE_STATUS_CHANGED', { connected: false, peer: null });
   }
 
-  _startLiveHeartbeat(peer) {
-    if (this.pingIntervalId) clearInterval(this.pingIntervalId);
-    let failedPings = 0;
-    this.pingIntervalId = setInterval(async () => {
-      if (!this.connectedPeer) return;
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
-      try {
-        const res = await fetch(`http://${peer.address}:${peer.port}/v1/live/ping`, {
-          signal: controller ? controller.signal : undefined
-        });
-        if (timeoutId) clearTimeout(timeoutId);
-        if (res.ok) {
-          failedPings = 0;
-          this.refreshPeerLastSeen(peer.deviceId);
-        } else {
-          failedPings += 1;
-        }
-      } catch (err) {
-        if (timeoutId) clearTimeout(timeoutId);
-        failedPings += 1;
-        logger.warn('Live ping failed:', err);
+  async _pingConnectedPeer(peer) {
+    if (!peer || !peer.address) return false;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
+    try {
+      const res = await fetch(`http://${peer.address}:${peer.port || 53318}/v1/live/ping`, {
+        signal: controller ? controller.signal : undefined
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+      if (res.ok) {
+        this.refreshPeerLastSeen(peer.deviceId);
+        return true;
       }
-      if (failedPings >= 3) {
-        logger.warn('Live peer heartbeat failed 3 times; disconnecting');
+      if (res.status === 401 || res.status === 403) {
+        logger.warn('Peer rejected live session; disconnecting');
         this.disconnectLive();
       }
-    }, 5000);
+      return false;
+    } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      logger.debug('Live ping transient error (keeping link alive):', err.message);
+      return false;
+    }
+  }
+
+  _startLiveHeartbeat(peer) {
+    if (this.pingIntervalId) clearInterval(this.pingIntervalId);
+    this.pingIntervalId = setInterval(() => {
+      if (!this.connectedPeer) return;
+      this._pingConnectedPeer(peer).catch((err) => {
+        logger.debug('Heartbeat check error:', err.message);
+      });
+    }, 10000);
   }
 
   toggleLiveClipboard() {

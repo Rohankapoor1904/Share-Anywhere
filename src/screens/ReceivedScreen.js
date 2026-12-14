@@ -7,10 +7,10 @@ import {
   TextInput,
   StyleSheet,
   SafeAreaView,
-  Linking,
   Alert
 } from 'react-native';
 import { useLocalShare } from '../engine/providers';
+import { NativeBridge } from '../native/NativeBridge';
 import { useTheme } from '../theme';
 import GlassCard from '../components/GlassCard';
 import EmptyState from '../components/EmptyState';
@@ -75,12 +75,15 @@ export default function ReceivedScreen() {
 
   const handleOpenFile = async (file) => {
     try {
-      const url = file.path.startsWith('file://') ? file.path : `file://${file.path}`;
-      const supported = await Linking.canOpenURL(url);
-      if (supported) {
-        await Linking.openURL(url);
+      const filePath = file.path || '';
+      if (!filePath) {
+        Alert.alert('File Not Found', `Could not locate ${file.name} on this device.`);
+        return;
+      }
+      if (/\.(apk|xapk|apkm|apks)$/i.test(file.name || '')) {
+        await NativeBridge.openContainingFolder(filePath);
       } else {
-        Alert.alert('Cannot Open File', `No app available on device to open ${file.name}.`);
+        await NativeBridge.openLocalFile(filePath, '', true);
       }
     } catch (err) {
       logger.error('Failed to open received file:', err);

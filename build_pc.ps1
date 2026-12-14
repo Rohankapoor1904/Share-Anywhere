@@ -61,6 +61,16 @@ if (-not (Test-Path $exePath)) {
 $exeSize = (Get-Item $exePath).Length / 1MB
 Write-Host " - Standalone Executable: $exePath ($([Math]::Round($exeSize, 2)) MB)" -ForegroundColor Green
 
+node ./scripts/build_installer.js
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$setupPath = "dist\LocalShare-Setup-1.2.84.exe"
+if (-not (Test-Path $setupPath)) {
+    Write-Host "ERROR: Setup installer not found: $setupPath" -ForegroundColor Red
+    exit 1
+}
+$setupSize = (Get-Item $setupPath).Length / 1MB
+Write-Host " - Windows Installer:     $setupPath ($([Math]::Round($setupSize, 2)) MB)" -ForegroundColor Green
+
 # 5. Live Health Check
 Write-Host "`n[5/5] Performing Live Desktop Engine Smoke Test..." -ForegroundColor Yellow
 $smokeOut = [System.IO.Path]::GetTempFileName()
@@ -68,12 +78,14 @@ $smokeErr = [System.IO.Path]::GetTempFileName()
 $process = Start-Process node -ArgumentList "desktop\engine\desktop-node.js" -PassThru -NoNewWindow -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr
 try {
     $token = $null
+    $smokePort = "53319"
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 300
         if (Test-Path $smokeOut) {
             $outText = Get-Content -Path $smokeOut -Raw -ErrorAction SilentlyContinue
-            if ($outText -match 'http://127\.0\.0\.1:53319/\?token=([0-9a-f]+)') {
-                $token = $Matches[1]
+            if ($outText -match 'http://127\.0\.0\.1:(\d+)/\?token=([0-9a-f]+)') {
+                $smokePort = $Matches[1]
+                $token = $Matches[2]
                 break
             }
         }
@@ -82,12 +94,12 @@ try {
         throw "Desktop engine did not emit a control token within timeout."
     }
     $headers = @{ "x-localshare-control-token" = $token }
-    $selfInfo = Invoke-RestMethod -Uri "http://127.0.0.1:53319/api/self" -Headers $headers -Method Get -TimeoutSec 5
+    $selfInfo = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/self" -Headers $headers -Method Get -TimeoutSec 5
     Write-Host " - Self Device: $($selfInfo.displayName) ($($selfInfo.address):$($selfInfo.port))" -ForegroundColor Green
     Write-Host " - Storage:     $($selfInfo.storageDir)" -ForegroundColor Green
     Write-Host " - Platform:    $($selfInfo.platform)" -ForegroundColor Green
 
-    $peers = Invoke-RestMethod -Uri "http://127.0.0.1:53319/api/peers" -Headers $headers -Method Get -TimeoutSec 5
+    $peers = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/peers" -Headers $headers -Method Get -TimeoutSec 5
     Write-Host " - Peer Service: Online (Active Peers: $($peers.Count))" -ForegroundColor Green
 } finally {
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue

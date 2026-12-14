@@ -72,6 +72,12 @@ export async function requestDiscoveryPermissions() {
       if (PermissionsAndroid.PERMISSIONS.READ_MEDIA_IMAGES) {
         permissions.push(PermissionsAndroid.PERMISSIONS.READ_MEDIA_IMAGES);
       }
+      if (PermissionsAndroid.PERMISSIONS.READ_MEDIA_VIDEO) {
+        permissions.push(PermissionsAndroid.PERMISSIONS.READ_MEDIA_VIDEO);
+      }
+      if (PermissionsAndroid.PERMISSIONS.READ_MEDIA_AUDIO) {
+        permissions.push(PermissionsAndroid.PERMISSIONS.READ_MEDIA_AUDIO);
+      }
     }
 
     // Android 12+ (API 31+)

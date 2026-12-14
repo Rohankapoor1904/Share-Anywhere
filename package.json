@@ -12,6 +12,7 @@
     "test:integration": "jest --config jest.integration.config.js --runInBand",
     "desktop": "node scripts/run_desktop.js",
     "desktop:build": "node ./scripts/build_desktop.js",
+    "desktop:installer": "node ./scripts/build_installer.js",
     "pc": "node scripts/run_desktop.js",
     "pc:server": "node desktop/engine/desktop-node.js",
     "e2e": "detox test --configuration android.emu.debug",
