@@ -65,7 +65,7 @@ class TransferServerModule(
 
     private var serverSocket: ServerSocket? = null
     private var isRunning = false
-    private val threadPool = Executors.newCachedThreadPool()
+    private val threadPool = Executors.newFixedThreadPool(8)
     private val receivedDir: File
     private val chunkEngine: ChunkEngine
     private val activeSessions = ConcurrentHashMap<String, JSONObject>()
@@ -1038,6 +1038,7 @@ class TransferServerModule(
     private fun handleClient(clientSocket: Socket) {
         try {
             clientSocket.tcpNoDelay = true
+            clientSocket.soTimeout = 120_000
             clientSocket.receiveBufferSize = 1024 * 1024
             clientSocket.sendBufferSize = 1024 * 1024
             clientSocket.use { s ->
@@ -1155,6 +1156,14 @@ class TransferServerModule(
                         val bodyStr = String(readBody(), Charsets.UTF_8)
                         val sessionJson = JSONObject(bodyStr)
                         val sessionId = sessionJson.optString("sessionId")
+                        if (!safeIdPattern.matches(sessionId)) {
+                            sendJsonResponse(output, 400, JSONObject().put("error", "invalid_session_id"))
+                            return
+                        }
+                        if (activeSessions.size >= 64 && !activeSessions.containsKey(sessionId)) {
+                            sendJsonResponse(output, 429, JSONObject().put("error", "too_many_sessions"))
+                            return
+                        }
                         val senderName = sessionJson.optJSONObject("sender")
                             ?.optString("displayName")
                             ?.takeIf { it.isNotEmpty() }

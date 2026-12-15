@@ -2,13 +2,23 @@
 
 LocalShare is a cross-platform, serverless local file sharing app built with React Native + Expo, Kotlin Android native modules, and an embedded Node.js gateway.
 
+> **Current implementation status:** transfers use plaintext HTTP, not TLS. BLE discovery
+> is present in native code but is not currently usable for transfers. Android has no
+> LocalSend receive endpoints. iOS receive support is not implemented. See
+> `docs/audit/SESSION_HANDOFF.md` for verified state and open work.
+
 ## Features
-- **LAN Direct Sharing**: Zero-cloud, encrypted, direct peer-to-peer file transfer over Wi-Fi/LAN.
-- **mDNS & BLE Discovery**: Real-time service advertising and continuous background scanning.
-- **Anti-Tamper & Security**: Ephemeral session certificates, strict certificate pinning, TOFU trust store, and constant-time 6-digit PIN verification.
+- **LAN Direct Sharing**: Zero-cloud, direct peer-to-peer file transfer over Wi-Fi/LAN.
+  Transport is currently plaintext HTTP; session tokens, SHA-256, and TOFU fingerprint
+  checks provide integrity/authentication but not confidentiality.
+- **mDNS & Subnet Discovery**: Real-time mDNS advertising plus active subnet probing.
+  The BLE module exists but peers without a routable IP are hidden.
+- **Anti-Tamper & Security**: Ephemeral keypair fingerprint, TOFU trust store, SHA-256
+  verification, and constant-time 6-digit PIN verification. There is no TLS server.
 - **Resumable Chunk Transfers**: Streaming chunk transfers (`.localshare.part`) with hash-verified resume.
-- **LocalSend v2.2 Interop**: Seamless cross-compatibility with LocalSend desktop and mobile clients.
-- **Adaptive Cross-Platform UI**: Supports Mobile (iOS/Android), Tablet, Desktop, and Android TV (D-pad navigable).
+- **LocalSend v2.2 Interop**: Desktop can send/receive; Android is currently send-only.
+- **Adaptive Cross-Platform UI**: Android and desktop are implemented. iOS receive is not
+  implemented; iOS is not currently a supported transfer target.
 - **Pure Standalone Windows Desktop App**: Native Windows desktop application with drag-and-drop file sharing, native Windows Explorer integration, and standalone packaging into `LocalShare.exe`.
 
 ## Quick Start & Running

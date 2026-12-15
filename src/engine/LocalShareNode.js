@@ -2,7 +2,7 @@ import { Platform, AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EngineEventEmitter, EngineEventType } from './EngineEvents';
 import { TrustStore } from './trustStore';
-import { PairingEngine } from './pairing';
+import { PairingEngine, generatePin } from './pairing';
 import { SendController } from './sendController';
 import { ReceiveController } from './receiveController';
 import { NearbyController } from './nearbyController';
@@ -99,6 +99,18 @@ export class LocalShareNode {
     this.pairing = new PairingEngine(this.trustStore, {
       autoAcceptTrusted: true,
       autoAcceptAll: false,
+      pinGenerator: async () => {
+        try {
+          const result = await NativeBridge.generatePin();
+          const pin = typeof result === 'string' ? result : result && result.pin;
+          if (pin && /^\d{6}$/.test(String(pin))) {
+            return String(pin);
+          }
+        } catch (err) {
+          logger.warn('Native PIN generation failed, using JS fallback:', err.message);
+        }
+        return generatePin();
+      },
       onChallenge: (challenge) => {
         this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, challenge);
       }
@@ -156,6 +168,7 @@ export class LocalShareNode {
     /** @type {string} */
     this.detectedLocalIp = '';
     this.discovering = false;
+    this.serverStarted = false;
     this.staleIntervalId = null;
     this.subnetScanIntervalId = null;
     this.isScanningSubnet = false;
@@ -246,7 +259,7 @@ export class LocalShareNode {
         displayName: cleanName,
         platform: this.selfDevice.platform
       });
-      if (this.discovering) {
+      if (this.discovering && this.serverStarted) {
         NativeBridge.registerMdns(this.selfDevice.port, {
           deviceId: this.selfDevice.deviceId,
           displayName: cleanName,
@@ -320,16 +333,28 @@ export class LocalShareNode {
       logger.warn('Failed retrieving ephemeral cert from native layer:', err.message);
     }
 
-    // Start native transfer server on port 53318
-    try {
-      await NativeBridge.startServer(this.selfDevice.port);
-      NativeBridge.updateDeviceInfo({
-        deviceId: this.selfDevice.deviceId,
-        displayName: this.selfDevice.displayName,
-        platform: this.selfDevice.platform
-      });
-    } catch (err) {
-      logger.warn('Failed starting native transfer server:', err.message);
+    // Start the native server on the first free candidate port and advertise
+    // only the port the OS actually bound.
+    this.serverStarted = false;
+    const candidatePorts = Array.from(new Set([this.selfDevice.port, 53328]));
+    for (const candidate of candidatePorts) {
+      try {
+        const bound = await NativeBridge.startServer(candidate);
+        const actual = typeof bound === 'number' ? bound : Number(bound && bound.port);
+        this.selfDevice.port = Number.isFinite(actual) && actual > 0 ? actual : candidate;
+        this.serverStarted = true;
+        NativeBridge.updateDeviceInfo({
+          deviceId: this.selfDevice.deviceId,
+          displayName: this.selfDevice.displayName,
+          platform: this.selfDevice.platform
+        });
+        break;
+      } catch (err) {
+        logger.warn(`Native transfer server could not bind port ${candidate}:`, err.message);
+      }
+    }
+    if (!this.serverStarted) {
+      logger.warn('Native transfer server failed on all candidate ports; mDNS advertisement is disabled');
     }
 
     // Bind native events
@@ -669,6 +694,7 @@ export class LocalShareNode {
     } catch (err) {
       logger.warn('Failed stopping native transfer server:', err.message);
     }
+    this.serverStarted = false;
     if (this.nativeUnsub) {
       this.nativeUnsub();
       this.nativeUnsub = null;
@@ -728,13 +754,17 @@ export class LocalShareNode {
     }
 
     try {
-      await NativeBridge.registerMdns(this.selfDevice.port, {
-        deviceId: this.selfDevice.deviceId,
-        displayName: this.selfDevice.displayName,
-        fingerprint: this.selfDevice.fingerprint,
-        platform: this.selfDevice.platform,
-        port: String(this.selfDevice.port)
-      });
+      if (this.serverStarted) {
+        await NativeBridge.registerMdns(this.selfDevice.port, {
+          deviceId: this.selfDevice.deviceId,
+          displayName: this.selfDevice.displayName,
+          fingerprint: this.selfDevice.fingerprint,
+          platform: this.selfDevice.platform,
+          port: String(this.selfDevice.port)
+        });
+      } else {
+        logger.warn('Skipping mDNS advertisement because the transfer server is not running');
+      }
       await NativeBridge.startMdnsDiscovery();
       await NativeBridge.startBleAdvertising(kBleServiceUuid, this.selfDevice.deviceId);
       await NativeBridge.startBleScanning(kBleServiceUuid);

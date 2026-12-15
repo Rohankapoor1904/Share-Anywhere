@@ -3,11 +3,18 @@
 ## Project Context
 - **Name**: LocalShare (`com.rohan.localshare`)
 - **Version**: `1.2.84`
-- **Spec**: Fully compliant with `AI_BUILD_SPEC (1).md`.
+- **Spec**: `AI_BUILD_SPEC (1).md` is the target contract. The current implementation is **not fully compliant**: plaintext HTTP (no TLS), non-functional BLE, no iOS receive, and no Android LocalSend receive.
 - **Contract**: Anti-Fake Contract (§3) enforced. No mock data in app, no stubbed native modules, no swallowed errors, no fake progress, real sockets/tests only.
 
+## Session Handoff (Read First)
+- **Resume point:** `docs/audit/SESSION_HANDOFF.md`
+- **Latest audit:** integration entry in `docs/audit/change_log.md`
+- **Verified state:** type-check and lint exit 0; 21/21 unit suites (170/170); 9/9 integration suites (67/67).
+- **Status:** offline/Nearby features are implemented; audit hardening is partially integrated. P0 gaps remain (BLE, TLS, Android LocalSend receive, iOS, desktop path allowlist, receive-session cleanup, native commit memory).
+- **Blocked verification:** `detox` is not installed; Java/Android SDK and a Windows host are unavailable here.
+
 ## Current State
-- **Status**: ALL PHASES COMPLETE, OFFLINE SHARING (NEARBY + PC BLE/HOTSPOT) BUILT & VERIFIED, ZERO MOCKS, ZERO DEAD UI, 21/21 UNIT TEST SUITES (170/170 TESTS) PASSING, 9/9 INTEGRATION TEST SUITES (67/67 TESTS) PASSING, ANDROID JUNIT TESTS PASSING, ZERO LINT WARNINGS/ERRORS, ZERO TS ERRORS.
+- **Status**: feature-complete on the existing main line, but security hardening is PARTIAL. See the handoff for P0 gaps.
 - **Offline Sharing: PC without Wi-Fi (2026-11-25)** (see `docs/architecture/offline-sharing.md` §2):
   - Phone `OfflinePcModule.kt` runs a BLE GATT bootstrap (ECDH P-256 → 6-digit code → AES-GCM credentials) and starts a Local-Only Hotspot.
   - The PC renderer uses Web Bluetooth; the engine (`offline-bootstrap.js`, `offline-session.js`, `wifi-join.js` netsh) joins the hotspot and opens the normal live link. The Wi-Fi is restored on disconnect or shutdown.

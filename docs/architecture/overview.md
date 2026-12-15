@@ -1,5 +1,10 @@
 # LocalShare Architecture Overview
 
+> **Current-state warning:** this document contains older architectural claims. The
+> implementation is **plaintext HTTP**, not TLS. BLE is present but not a usable transfer
+> discovery channel. Android has no LocalSend receive endpoints. See
+> `../audit/SESSION_HANDOFF.md` for the verified state and open work.
+
 LocalShare consists of three cooperating layers:
 
 ```
@@ -11,26 +16,35 @@ LocalShare consists of three cooperating layers:
 ├───────────────┬───────────────────────────────┬───────────────┤
 │ Kotlin native │  embedded Node.js gateway     │  JS-only bits │
 │ (Android)     │  (nodejs-assets)              │               │
-│ TLS server +  │  LocalSend v2.2 HTTP server   │ trust store,  │
-│ pinning, mDNS │  + transfer relay + WS ctrl   │ pairing, fmt  │
-│ BLE, service  │                               │               │
-│ cert, SHA-256 │                               │               │
+│ Plain HTTP    │  LocalSend v2.2 HTTP server   │ trust store,  │
+│ server, mDNS  │  (desktop only)               │ pairing, fmt  │
+│ BLE module*   │                               │               │
+│ SHA-256       │                               │               │
 └───────────────┴───────────────────────────────┴───────────────┘
 ```
 
 ## Layer Responsibilities
 
 ### 1. Kotlin Native Layer (`android/app/src/main/java/com/rohan/localshare/`)
-- **TLS Server & Pinning**: OkHttp + Conscrypt, custom `X509TrustManager` accepting only pinned peer fingerprints.
+- **Plain HTTP Server (No TLS)**: `TransferServerModule` serves LocalShare over cleartext
+  HTTP. `TransferClientModule` contains a pinned-HTTPS client but is not used by the JS
+  engine. There is no TLS server, and the “certificate” produced by `EphemeralCertModule`
+  is a public-key PEM, not a valid X.509 certificate.
 - **mDNS Service**: Android `NsdManager` advertising `_localshare._tcp` with TXT records.
-- **BLE Service**: `BluetoothLeAdvertiser` and `BluetoothLeScanner` for short-range discovery.
+- **BLE Module (non-functional)**: `BluetoothLeAdvertiser`/`BluetoothLeScanner` exist,
+  but the advertisement is a truncated device ID and scan results expose a BLE MAC with
+  no IP/port. The JS engine hides these peers; BLE cannot currently transfer files.
 - **Chunk Engine**: Chunked read/write with partial resume (`.localshare.part`).
 - **Foreground Service**: `TransferForegroundService` ensuring sustained background transfers.
-- **Crypto & Pin**: Ephemeral per-session self-signed certificate generation, streaming SHA-256 checksums, and constant-time PIN comparison.
+- **Crypto & Pin**: Ephemeral RSA keypair and public-key fingerprint, streaming SHA-256
+  checksums, and constant-time PIN comparison. No TLS handshake is implemented.
 
 ### 2. Embedded Node.js Gateway (`nodejs-assets/nodejs-project/`)
-- Runs a LocalSend v2.2 HTTP server on port `53317` for interop with LocalSend clients.
-- Runs an embedded transfer server fallback and WebSocket control interface to the React Native engine.
+- Contains LocalSend v2.2 and LocalShare HTTP gateways on ports `53317`/`53318`.
+- It is **not started by the Android app** in the current implementation; Android uses the
+  Kotlin `TransferServerModule` instead. The Node gateways are exercised by integration
+  tests and by the desktop engine.
+- There is no WebSocket control interface in the current code.
 
 ### 3. React Native JavaScript Engine & UI (`src/`)
 - **Engine Facade (`src/engine/LocalShareNode.js`)**: Coordinates peer discovery, pairing challenges, transfer queues, and protocol routing.
@@ -41,7 +55,10 @@ LocalShare consists of three cooperating layers:
 ### 4. Pure Standalone Windows Desktop Layer (`desktop/`)
 - **Electron Main Window (`desktop/main.js`)**: Native desktop window with single instance lock, lifecycle management, and native IPC handlers for file dialogs (`dialog:openFiles`, `dialog:openFolder`) and Windows Explorer reveals (`shell:showInFolder`).
 - **Preload Bridge (`desktop/preload.js`)**: Secure context isolation exposing `window.electronAPI` to the desktop interface.
-- **Desktop Engine (`desktop/engine/desktop-node.js`)**: TransferGateway on port 53318, LocalSend on port 53317, UDP multicast discovery, full chunked file upload/streaming via `/api/send`, and internal control API on port 53319.
+- **Desktop Engine (`desktop/engine/desktop-node.js`)**: plaintext HTTP TransferGateway on
+  port 53318, LocalSend on port 53317, UDP multicast discovery, full chunked file
+  upload/streaming via `/api/send`, and a per-run-token-protected control API on port
+  53319. No TLS server exists.
 - **Desktop UI (`desktop/public/`)**: Glassmorphic UI supporting 4 themes (Midnight, Obsidian, Cyber Neon, Daylight), radar sweep, drag-and-drop file staging, live transfer progress tracking, and received files manager.
 - **Packaging Pipeline (`scripts/build_desktop.js` & `build_pc.ps1`)**: Packages the client into a self-contained standalone executable `dist/LocalShare-win32-x64/LocalShare.exe` (168.84 MB) requiring no external browser or live server.
 

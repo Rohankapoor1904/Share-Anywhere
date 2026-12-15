@@ -1385,3 +1385,27 @@ This file tracks every modification made across the codebase, recording exact ta
 - `npm test`: 21/21 suites, 170/170 tests passing.
 - `npm run test:integration`: 9/9 suites, 67/67 tests passing.
 - `.\android\gradlew.bat -p android :app:testDebugUnitTest`: `BUILD SUCCESSFUL` (`:app:compileDebugKotlin`, `:app:testDebugUnitTest`).
+
+## [Audit Integration] Pairing CSPRNG, Server Port Fallback, Native Resource Bounds
+
+### Changes Implemented
+1. **Pairing hardening (`src/engine/pairing.js`, `src/engine/LocalShareNode.js`)**:
+   - Replaced the `Math.random()` PIN generator with `NativeBridge.generatePin()` plus a CSPRNG fallback.
+   - Serialized `PairingEngine.evaluate()` through a promise chain so concurrent attempts cannot lose failed-attempt increments.
+   - Added challenge TTL/count caps, tracked-device cap, global failure window, and persisted failed-attempt counters.
+2. **Native server startup (`src/engine/LocalShareNode.js`)**:
+   - Tries ports `53318` and `53328`, then advertises the port the OS actually bound.
+   - Skips mDNS registration when the native server failed to start.
+3. **Native resource bounds (`android/.../transfer/TransferServerModule.kt`)**:
+   - Replaced the unbounded cached thread pool with a fixed 8-thread pool.
+   - Added a 120s socket read timeout, safe session-ID validation, and a 64-active-session cap.
+4. **Documentation reality sync**:
+   - Added `docs/audit/SESSION_HANDOFF.md`.
+   - Corrected TLS/BLE/LocalSend/iOS claims in `README.md`, `BRAIN.md`, `docs/README.md`, and `docs/architecture/overview.md`.
+
+### Verification Evidence
+- `npm run type-check`: 0 errors.
+- `npm run lint`: 0 errors, 0 warnings.
+- `npm test -- --runInBand`: 21/21 suites, 170/170 tests passing.
+- `npm run test:integration -- --runInBand`: 9/9 suites, 67/67 tests passing.
+- Kotlin/Gradle: not run in this environment (no Java/Android SDK).
