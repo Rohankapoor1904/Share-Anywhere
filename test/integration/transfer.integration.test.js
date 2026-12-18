@@ -37,6 +37,13 @@ function makeRequest(options, postData) {
   });
 }
 
+function listenOnRandomPort(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
 function sendChunk(port, sessionId, fileId, offset, chunkBuffer) {
   return new Promise((resolve, reject) => {
     const req = http.request({
@@ -405,6 +412,100 @@ describe('Real-Socket Transfer Gateway Integration Tests (§12.2)', () => {
     expect((await putStream('sess-stream-big', 'big-stream', 0, crypto.randomBytes(101))).statusCode).toBe(413);
     expect((await putStream('never-accepted', 'ghost-stream', 0, Buffer.from('x'))).statusCode).toBe(403);
     expect(fs.existsSync(path.join(testDir, `ghost-stream${protocol.kPartialSuffix}`))).toBe(false);
+  });
+
+  test('cancel removes the session, metrics, and partial file', async () => {
+    const bytes = crypto.randomBytes(2048);
+    await openSession('sess-cancel', [
+      { fileId: 'cancel-file', fileName: 'cancel.bin', fileSize: bytes.length, sha256: '' }
+    ]);
+    const ack = await sendChunk(testPort, 'sess-cancel', 'cancel-file', 0, bytes);
+    expect(ack.statusCode).toBe(200);
+    const partPath = path.join(testDir, `cancel-file${protocol.kPartialSuffix}`);
+    expect(fs.existsSync(partPath)).toBe(true);
+
+    const cancel = await makeRequest({
+      hostname: '127.0.0.1',
+      port: testPort,
+      path: '/v1/cancel',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    }, { sessionId: 'sess-cancel' });
+
+    expect(cancel.statusCode).toBe(200);
+    expect(cancel.body.ok).toBe(true);
+    expect(cancel.body.removedFiles).toContain('cancel-file');
+    expect(fs.existsSync(partPath)).toBe(false);
+    expect(server.activeSessions.has('sess-cancel')).toBe(false);
+    expect(server.sessionMetrics.has('sess-cancel')).toBe(false);
+
+    const afterCancel = await sendChunk(testPort, 'sess-cancel', 'cancel-file', 0, bytes);
+    expect(afterCancel.statusCode).toBe(403);
+  });
+
+  test('pruneExpiredSessions cancels an idle session and deletes its partial file', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-prune-'));
+    const gateway = new TransferGateway({ port: 0, storageDir: dir, sessionTtlMs: 1000 });
+    await gateway.start();
+    const partPath = path.join(dir, `idle-file${protocol.kPartialSuffix}`);
+    fs.writeFileSync(partPath, 'stale bytes');
+    gateway.activeSessions.set('sess-idle', {
+      sessionId: 'sess-idle',
+      files: [{ fileId: 'idle-file', fileName: 'idle.bin', fileSize: 11 }],
+      createdAt: Date.now() - 5000,
+      lastActivityAt: Date.now() - 5000
+    });
+
+    expect(gateway.pruneExpiredSessions()).toBe(1);
+    expect(gateway.activeSessions.has('sess-idle')).toBe(false);
+    expect(fs.existsSync(partPath)).toBe(false);
+    await gateway.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('a session is refused with 507 when the requested bytes do not fit', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-disk-'));
+    const gateway = new TransferGateway({
+      port: 0,
+      storageDir: dir,
+      minFreeBytes: Number.MAX_SAFE_INTEGER
+    });
+    const port = (await gateway.start()).port;
+    const res = await makeRequest({
+      hostname: '127.0.0.1',
+      port,
+      path: '/v1/session',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    }, new SessionRequest({
+      sessionId: 'sess-nospace',
+      sender: { deviceId: 'client-nospace' },
+      files: [new FileDescriptor({ fileId: 'nospace-file', fileName: 'big.bin', fileSize: 1024, sha256: '' })]
+    }).toJSON());
+
+    expect(res.statusCode).toBe(507);
+    expect(res.body.error).toContain('disk space');
+    expect(gateway.activeSessions.has('sess-nospace')).toBe(false);
+    await gateway.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('the gateway falls back to the next candidate port when the first is busy', async () => {
+    const blocker = http.createServer();
+    const busyPort = await listenOnRandomPort(blocker);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-port-'));
+    const gateway = new TransferGateway({
+      port: busyPort,
+      portCandidates: [busyPort, 0],
+      storageDir: dir
+    });
+
+    const addr = await gateway.start();
+    expect(addr.port).not.toBe(busyPort);
+    expect(addr.port).toBeGreaterThan(0);
+    await gateway.stop();
+    await new Promise((resolve) => blocker.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   test('stop() finishes even while an upload is still in flight', async () => {

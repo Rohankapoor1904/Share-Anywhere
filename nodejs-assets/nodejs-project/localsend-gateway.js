@@ -6,7 +6,12 @@ const crypto = require('crypto');
 const fsService = require('./fs-service');
 
 const LOCALSEND_PORT = 53317;
+const LOCALSEND_PORT_FALLBACKS = [LOCALSEND_PORT, 53327, 53337];
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_ACTIVE_SESSIONS = 64;
+const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_DISK_RESERVE_BYTES = 64 * 1024 * 1024;
+const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 /**
  * Report an expected, non-fatal network error (multicast unsupported, a stray
@@ -25,6 +30,10 @@ class LocalSendGateway {
   /**
    * @param {object} [options]
    * @param {number} [options.port=53317]
+   * @param {number[]} [options.portCandidates] - Ordered HTTP ports to try; defaults to 53317/53327/53337.
+   * @param {number} [options.discoveryPort=53317] - UDP discovery port, independent of the HTTP port.
+   * @param {number} [options.minFreeBytes] - Free space kept in reserve before accepting an upload.
+   * @param {number} [options.sessionTtlMs] - Idle sessions older than this are cancelled.
    * @param {string} [options.storageDir]
    * @param {string} [options.alias='LocalShare Device']
    * @param {string} [options.deviceType='mobile']
@@ -35,7 +44,19 @@ class LocalSendGateway {
    * @param {(fileInfo: object) => void} [options.onFileReceived]
    */
   constructor(options = {}) {
-    this.port = options.port !== undefined ? options.port : LOCALSEND_PORT;
+    const requestedPort = options.port !== undefined ? options.port : LOCALSEND_PORT;
+    this.port = requestedPort;
+    const candidates = Array.isArray(options.portCandidates)
+      ? options.portCandidates.filter((p) => Number.isInteger(p) && p >= 0 && p <= 65535)
+      : (requestedPort === LOCALSEND_PORT ? LOCALSEND_PORT_FALLBACKS : [requestedPort]);
+    this.portCandidates = candidates.includes(requestedPort) ? candidates : [requestedPort, ...candidates];
+    this.discoveryPort = options.discoveryPort !== undefined ? options.discoveryPort : LOCALSEND_PORT;
+    this.minFreeBytes = Number.isFinite(options.minFreeBytes)
+      ? Math.max(0, options.minFreeBytes)
+      : DEFAULT_DISK_RESERVE_BYTES;
+    this.sessionTtlMs = Number.isFinite(options.sessionTtlMs) && options.sessionTtlMs > 0
+      ? options.sessionTtlMs
+      : DEFAULT_SESSION_TTL_MS;
     this.storageDir = options.storageDir || path.join(__dirname, 'temp_storage');
     this.alias = options.alias || 'LocalShare Device';
     this.deviceType = options.deviceType || 'mobile';
@@ -48,6 +69,11 @@ class LocalSendGateway {
     this.httpServer = null;
     this.udpSocket = null;
     this.sessions = new Map();
+    /** @type {Map<string, Set<import('fs').WriteStream>>} */
+    this.uploadStreams = new Map();
+    /** @type {Map<string, Set<string>>} */
+    this.uploadPaths = new Map();
+    this.sessionSweepTimer = null;
 
     if (!fs.existsSync(this.storageDir)) {
       fs.mkdirSync(this.storageDir, { recursive: true });
@@ -58,6 +84,10 @@ class LocalSendGateway {
    * Start LocalSend HTTP server and multicast listener.
    */
   async start() {
+    if (this.sessionSweepTimer) {
+      clearInterval(this.sessionSweepTimer);
+      this.sessionSweepTimer = null;
+    }
     await this.startHttpServer();
     if (this.enableMulticast) {
       try {
@@ -67,12 +97,25 @@ class LocalSendGateway {
         logIgnored('multicast start', err);
       }
     }
+    this.sessionSweepTimer = setInterval(
+      () => this.pruneExpiredSessions(),
+      Math.min(60000, Math.max(1000, this.sessionTtlMs))
+    );
+    if (this.sessionSweepTimer.unref) this.sessionSweepTimer.unref();
   }
 
   /**
    * Stop LocalSend servers.
    */
   async stop() {
+    if (this.sessionSweepTimer) {
+      clearInterval(this.sessionSweepTimer);
+      this.sessionSweepTimer = null;
+    }
+    // LocalSend uploads cannot resume after restart, so drop their partial files now.
+    for (const sessionId of [...this.sessions.keys()]) {
+      this.cancelSession(sessionId);
+    }
     if (this.httpServer) {
       const server = this.httpServer;
       await new Promise((resolve) => {
@@ -93,38 +136,61 @@ class LocalSendGateway {
 
   startHttpServer() {
     return new Promise((resolve, reject) => {
-      // requestTimeout 0: a single large upload may legitimately take longer than 5 minutes.
-      this.httpServer = http.createServer({ requestTimeout: 0 }, (req, res) => {
-        this.handleHttp(req, res).catch((err) => {
-          console.error('[LocalSendGateway] Unhandled request error:', err);
-          if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Internal server error' }));
-          } else {
-            res.destroy();
-          }
+      const createServer = () => {
+        // requestTimeout 0: a single large upload may legitimately take longer than 5 minutes.
+        const server = http.createServer({ requestTimeout: 0 }, (req, res) => {
+          this.handleHttp(req, res).catch((err) => {
+            console.error('[LocalSendGateway] Unhandled request error:', err);
+            if (!res.headersSent) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Internal server error' }));
+            } else {
+              res.destroy();
+            }
+          });
         });
-      });
-      this.httpServer.on('connection', (socket) => {
-        socket.setNoDelay(true);
-        socket.setKeepAlive(true, 10000);
-      });
-      this.httpServer.on('error', (err) => {
-        if (/** @type {any} */ (err).code === 'EADDRINUSE' && this.port === LOCALSEND_PORT) {
-          this.port = 53327;
-          try {
-            this.httpServer.listen(this.port, '0.0.0.0', () => resolve(undefined));
-            return;
-          } catch (retryErr) {
-            reject(retryErr);
+        server.on('connection', (socket) => {
+          socket.setNoDelay(true);
+          socket.setKeepAlive(true, 10000);
+        });
+        return server;
+      };
+
+      let index = 0;
+      let settled = false;
+      const tryListen = () => {
+        if (settled) return;
+        if (index >= this.portCandidates.length) {
+          settled = true;
+          reject(Object.assign(new Error('No available LocalSend HTTP port'), { code: 'EADDRINUSE' }));
+          return;
+        }
+        const candidate = this.portCandidates[index++];
+        const server = createServer();
+        this.httpServer = server;
+        const onError = (err) => {
+          server.removeListener('error', onError);
+          if (/** @type {any} */ (err).code === 'EADDRINUSE' || /** @type {any} */ (err).code === 'EACCES') {
+            tryListen();
             return;
           }
-        }
-        reject(err);
-      });
-      this.httpServer.listen(this.port, '0.0.0.0', () => {
-        resolve();
-      });
+          settled = true;
+          reject(err);
+        };
+        server.once('error', onError);
+        server.listen(candidate, '0.0.0.0', () => {
+          server.removeListener('error', onError);
+          if (settled) return;
+          settled = true;
+          const addr = server.address();
+          this.port = typeof addr === 'object' && addr ? addr.port : candidate;
+          server.on('error', (err) => {
+            console.error('[LocalSendGateway] HTTP server error:', err.message);
+          });
+          resolve();
+        });
+      };
+      tryListen();
     });
   }
 
@@ -156,7 +222,7 @@ class LocalSendGateway {
       }
     });
 
-    this.udpSocket.bind(this.port, () => {
+    this.udpSocket.bind(this.discoveryPort, () => {
       try {
         this.udpSocket.setBroadcast(true);
         // Do not receive our own multicast announcements back as a peer
@@ -170,12 +236,12 @@ class LocalSendGateway {
   }
 
   /**
-   * Broadcast LocalSend presence announcement over UDP multicast and broadcast.
+   * LocalSend discovery payload. `port` is the actual HTTP port, which may differ
+   * from the fixed UDP discovery port after an EADDRINUSE fallback.
+   * @returns {object}
    */
-  broadcastAnnouncement() {
-    if (!this.udpSocket) return;
-
-    const message = JSON.stringify({
+  buildAnnouncement() {
+    return {
       alias: this.alias,
       version: '2.2',
       deviceModel: 'LocalShare',
@@ -185,14 +251,23 @@ class LocalSendGateway {
       protocol: 'http',
       download: true,
       announcement: true
-    });
+    };
+  }
 
-    // Send to multicast group
-    this.udpSocket.send(message, 0, message.length, this.port, MULTICAST_ADDR);
+  /**
+   * Broadcast LocalSend presence announcement over UDP multicast and broadcast.
+   */
+  broadcastAnnouncement() {
+    if (!this.udpSocket || !this.discoveryPort) return;
+
+    const message = JSON.stringify(this.buildAnnouncement());
+
+    // Send to the fixed discovery port; `port` in the payload advertises the HTTP port.
+    this.udpSocket.send(message, 0, message.length, this.discoveryPort, MULTICAST_ADDR);
 
     // Also send to local broadcast address for routers with multicast filtering
     try {
-      this.udpSocket.send(message, 0, message.length, this.port, '255.255.255.255');
+      this.udpSocket.send(message, 0, message.length, this.discoveryPort, '255.255.255.255');
     } catch (err) {
       logIgnored('broadcast send', err);
     }
@@ -200,6 +275,85 @@ class LocalSendGateway {
 
   announcePresence() {
     this.broadcastAnnouncement();
+  }
+
+  /**
+   * Stop tracking an upload. When `removeFile` is true, delete the destination
+   * file too (aborted/failed/cancelled uploads must not leave a partial file).
+   * @param {string} sessionId
+   * @param {string} destPath
+   * @param {import('fs').WriteStream|null} fileStream
+   * @param {boolean} removeFile
+   */
+  releaseUpload(sessionId, destPath, fileStream, removeFile) {
+    if (fileStream) {
+      const streams = this.uploadStreams.get(sessionId);
+      if (streams) {
+        streams.delete(fileStream);
+        if (streams.size === 0) this.uploadStreams.delete(sessionId);
+      }
+    }
+    const paths = this.uploadPaths.get(sessionId);
+    if (paths) {
+      paths.delete(destPath);
+      if (paths.size === 0) this.uploadPaths.delete(sessionId);
+    }
+    if (!removeFile) return;
+    try {
+      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+    } catch (err) {
+      logIgnored('upload cleanup', err);
+    }
+  }
+
+  /**
+   * Remove an upload session, destroy its active streams, and delete partial files.
+   * @param {string} sessionId
+   * @returns {{ ok: boolean, sessionId: string, removedFiles: string[] }}
+   */
+  cancelSession(sessionId) {
+    if (!SAFE_ID_PATTERN.test(String(sessionId || ''))) {
+      return { ok: false, sessionId: String(sessionId || ''), removedFiles: [] };
+    }
+    this.sessions.delete(sessionId);
+    const streams = this.uploadStreams.get(sessionId);
+    if (streams) {
+      for (const stream of streams) stream.destroy();
+      this.uploadStreams.delete(sessionId);
+    }
+    const paths = this.uploadPaths.get(sessionId);
+    const removedFiles = [];
+    if (paths) {
+      for (const destPath of paths) {
+        try {
+          if (fs.existsSync(destPath)) {
+            fs.unlinkSync(destPath);
+            removedFiles.push(path.basename(destPath));
+          }
+        } catch (err) {
+          logIgnored('cancel upload cleanup', err);
+        }
+      }
+      this.uploadPaths.delete(sessionId);
+    }
+    return { ok: true, sessionId, removedFiles };
+  }
+
+  /**
+   * Cancel sessions with no activity for `sessionTtlMs`.
+   * @param {number} [now]
+   * @returns {number}
+   */
+  pruneExpiredSessions(now = Date.now()) {
+    let removed = 0;
+    for (const [sessionId, session] of [...this.sessions]) {
+      const lastActivity = Number(session.lastActivityAt || session.createdAt) || 0;
+      if (lastActivity > 0 && now - lastActivity > this.sessionTtlMs) {
+        this.cancelSession(sessionId);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   async handleHttp(req, res) {
@@ -241,6 +395,29 @@ class LocalSendGateway {
 
       if (pathname === '/api/localsend/v2/prepare-upload' && method === 'POST') {
         const body = await this.readJsonBody(req);
+        const filesObj = body.files || {};
+        let totalBytes = 0;
+        for (const file of Object.values(filesObj)) {
+          totalBytes += Math.max(0, Number(file && file.size) || 0);
+        }
+        if (!fsService.hasDiskSpace(this.storageDir, totalBytes, this.minFreeBytes)) {
+          res.writeHead(507, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: 'Not enough free disk space',
+            requiredBytes: totalBytes,
+            freeBytes: fsService.getFreeDiskSpace(this.storageDir)
+          }));
+          return;
+        }
+        if (this.sessions.size >= MAX_ACTIVE_SESSIONS) {
+          this.pruneExpiredSessions();
+          if (this.sessions.size >= MAX_ACTIVE_SESSIONS) {
+            res.writeHead(429, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Too many active upload sessions' }));
+            return;
+          }
+        }
+
         const evalRes = await this.onUploadRequest(body);
         if (!evalRes.accepted) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -250,7 +427,6 @@ class LocalSendGateway {
 
         const sessionId = crypto.randomBytes(8).toString('hex');
         const tokenMap = {};
-        const filesObj = body.files || {};
 
         for (const fileId of Object.keys(filesObj)) {
           tokenMap[fileId] = crypto.randomBytes(16).toString('hex');
@@ -260,7 +436,8 @@ class LocalSendGateway {
           info: body.info,
           files: filesObj,
           tokens: tokenMap,
-          createdAt: Date.now()
+          createdAt: Date.now(),
+          lastActivityAt: Date.now()
         });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -286,6 +463,7 @@ class LocalSendGateway {
           res.end(JSON.stringify({ error: 'Invalid sessionId or token' }));
           return;
         }
+        session.lastActivityAt = Date.now();
         // Upload tokens are single-use.
         delete session.tokens[fileId];
 
@@ -296,11 +474,36 @@ class LocalSendGateway {
         const safeName = fsService.sanitizeFileName(fileMeta.fileName, fallbackName);
         const destPath = fsService.uniquePath(path.join(this.storageDir, safeName));
         const fileStream = fs.createWriteStream(destPath, { highWaterMark: 2 * 1024 * 1024 });
+        const streams = this.uploadStreams.get(sessionId) || new Set();
+        streams.add(fileStream);
+        this.uploadStreams.set(sessionId, streams);
+        const paths = this.uploadPaths.get(sessionId) || new Set();
+        paths.add(destPath);
+        this.uploadPaths.set(sessionId, paths);
 
-        req.on('error', (err) => fileStream.destroy(err));
+        let finished = false;
+        const abortUpload = () => {
+          if (finished) return;
+          finished = true;
+          this.releaseUpload(sessionId, destPath, fileStream, true);
+          fileStream.destroy();
+        };
+
+        req.on('error', (err) => {
+          abortUpload();
+          fileStream.destroy(err);
+        });
+        req.on('aborted', abortUpload);
+        req.on('close', () => {
+          if (!req.complete) abortUpload();
+        });
+        req.on('data', () => { session.lastActivityAt = Date.now(); });
         req.pipe(fileStream);
 
         fileStream.on('finish', () => {
+          if (finished) return;
+          finished = true;
+          this.releaseUpload(sessionId, destPath, fileStream, false);
           if (this.onFileReceived) {
             let fileSize = 0;
             try {
@@ -316,14 +519,20 @@ class LocalSendGateway {
               fileSize
             });
           }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ status: 'ok', fileId }));
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'ok', fileId }));
+          }
         });
 
         fileStream.on('error', (err) => {
           req.unpipe(fileStream);
           req.resume();
-          if (!res.headersSent) {
+          if (!finished) {
+            finished = true;
+            this.releaseUpload(sessionId, destPath, fileStream, true);
+          }
+          if (!res.headersSent && !res.destroyed && !res.writableEnded) {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: err.message }));
           }
@@ -333,11 +542,14 @@ class LocalSendGateway {
 
       if (pathname === '/api/localsend/v2/cancel' && method === 'POST') {
         const sessionId = url.searchParams.get('sessionId');
-        if (sessionId) {
-          this.sessions.delete(sessionId);
+        if (!sessionId || !SAFE_ID_PATTERN.test(sessionId)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid sessionId' }));
+          return;
         }
+        const result = this.cancelSession(sessionId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ok' }));
+        res.end(JSON.stringify({ status: 'ok', ...result }));
         return;
       }
 

@@ -5,6 +5,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   selectFiles: () => ipcRenderer.invoke('dialog:openFiles'),
   // Real on-disk path of a dropped or picked File (File.path is not available in sandboxed windows).
   getPathForFile: (file) => (webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : ''),
+  // Grant send access only for real File objects the user dropped or picked.
+  stageFiles: (files) => {
+    const paths = Array.from(files || [])
+      .map((file) => (webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : ''))
+      .filter(Boolean);
+    return ipcRenderer.invoke('files:allowSendPaths', paths);
+  },
   selectFolder: () => ipcRenderer.invoke('dialog:openFolder'),
   openItem: (targetPath) => ipcRenderer.invoke('shell:openItem', targetPath),
   showInFolder: (targetPath) => ipcRenderer.invoke('shell:showInFolder', targetPath),

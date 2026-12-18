@@ -609,6 +609,40 @@ function searchFiles(query = '', limit = 50, maxDepth = 4, rootDir = null) {
 }
 
 /**
+ * Free bytes available on the filesystem that holds `targetPath`.
+ * Returns null when the platform cannot report it.
+ * @param {string} targetPath
+ * @returns {number|null}
+ */
+function getFreeDiskSpace(targetPath) {
+  try {
+    if (typeof fs.statfsSync !== 'function') return null;
+    const stats = fs.statfsSync(targetPath);
+    const availableBlocks = Number(stats.bavail !== undefined ? stats.bavail : stats.bfree);
+    return availableBlocks * Number(stats.bsize);
+  } catch (err) {
+    logIgnored('statfs free space', err);
+    return null;
+  }
+}
+
+/**
+ * True when `requiredBytes` plus `reserveBytes` fit on the target filesystem.
+ * Unknown free space is treated as sufficient so a missing statfs cannot block transfers.
+ * @param {string} targetPath
+ * @param {number} requiredBytes
+ * @param {number} [reserveBytes=0]
+ * @returns {boolean}
+ */
+function hasDiskSpace(targetPath, requiredBytes, reserveBytes = 0) {
+  const free = getFreeDiskSpace(targetPath);
+  if (free === null) return true;
+  const required = Math.max(0, Number(requiredBytes) || 0);
+  const reserve = Math.max(0, Number(reserveBytes) || 0);
+  return free >= required + reserve;
+}
+
+/**
  * Get system telemetry: disk storage, memory, platform, hostname.
  * @returns {object}
  */
@@ -662,5 +696,7 @@ module.exports = {
   deleteEntry,
   listCategory,
   searchFiles,
-  getTelemetry
+  getTelemetry,
+  getFreeDiskSpace,
+  hasDiskSpace
 };

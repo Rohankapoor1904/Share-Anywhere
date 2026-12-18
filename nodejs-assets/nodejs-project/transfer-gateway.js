@@ -24,6 +24,9 @@ const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const TOKEN_HASH_PATTERN = /^[0-9a-f]{64}$/;
 /** Remembered devices kept at most; the least recently seen is dropped first. */
 const MAX_PAIRED_DEVICES = 20;
+const TRANSFER_PORT_FALLBACKS = [protocol.kDefaultPort, 53328, 53338];
+const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_DISK_RESERVE_BYTES = 64 * 1024 * 1024;
 
 /**
  * Tokens are stored and compared as SHA-256 hashes, so the paired-devices file
@@ -150,6 +153,9 @@ class TransferGateway {
   /**
    * @param {object} [options]
    * @param {number} [options.port=53318]
+   * @param {number[]} [options.portCandidates] - Ordered ports to try; defaults to 53318/53328/53338.
+   * @param {number} [options.minFreeBytes] - Free space kept in reserve before accepting a session.
+   * @param {number} [options.sessionTtlMs] - Idle sessions older than this are cancelled.
    * @param {string} [options.storageDir]
    * @param {object} [options.tls] - { key: Buffer | string, cert: Buffer | string }
    * @param {DeviceInfo} [options.selfDevice]
@@ -168,7 +174,18 @@ class TransferGateway {
    * @param {{ readText: () => string, writeText: (text: string) => boolean }} [options.clipboardAdapter]
    */
   constructor(options = {}) {
-    this.port = typeof options.port === 'number' ? options.port : protocol.kDefaultPort;
+    const requestedPort = typeof options.port === 'number' ? options.port : protocol.kDefaultPort;
+    this.port = requestedPort;
+    const candidates = Array.isArray(options.portCandidates)
+      ? options.portCandidates.filter((p) => Number.isInteger(p) && p >= 0 && p <= 65535)
+      : (requestedPort === protocol.kDefaultPort ? TRANSFER_PORT_FALLBACKS : [requestedPort]);
+    this.portCandidates = candidates.includes(requestedPort) ? candidates : [requestedPort, ...candidates];
+    this.minFreeBytes = Number.isFinite(options.minFreeBytes)
+      ? Math.max(0, options.minFreeBytes)
+      : DEFAULT_DISK_RESERVE_BYTES;
+    this.sessionTtlMs = Number.isFinite(options.sessionTtlMs) && options.sessionTtlMs > 0
+      ? options.sessionTtlMs
+      : DEFAULT_SESSION_TTL_MS;
     this.storageDir = options.storageDir || path.join(__dirname, 'temp_storage');
     this.tls = options.tls || null;
     this.selfDevice = options.selfDevice || new DeviceInfo({
@@ -211,11 +228,14 @@ class TransferGateway {
     this.sessionMetrics = new Map();
     /** @type {Set<fs.WriteStream>} */
     this.activeWriteStreams = new Set();
+    /** @type {Map<fs.WriteStream, string>} Write stream to owning session id. */
+    this.streamSessions = new Map();
     /** @type {Map<string, { sha256: string, bytes: number }>} SHA-256 computed while a file streamed in. */
     this.streamDigests = new Map();
     this.connectedPeer = null;
     this.lastClipboardHash = null;
     this.server = null;
+    this.sessionSweepTimer = null;
 
     if (!fs.existsSync(this.storageDir)) {
       fs.mkdirSync(this.storageDir, { recursive: true });
@@ -227,6 +247,10 @@ class TransferGateway {
    * @returns {Promise<{ port: number, address: string }>}
    */
   start() {
+    if (this.sessionSweepTimer) {
+      clearInterval(this.sessionSweepTimer);
+      this.sessionSweepTimer = null;
+    }
     return new Promise((resolve, reject) => {
       const handler = (req, res) => {
         this.handleRequest(req, res).catch((err) => {
@@ -234,49 +258,61 @@ class TransferGateway {
           sendJson(res, 500, { error: 'Internal server error' });
         });
       };
+      const createServer = () => {
+        const server = this.tls
+          ? https.createServer({ ...this.tls, requestTimeout: 0 }, handler)
+          : http.createServer({ requestTimeout: 0 }, handler);
+        server.on('connection', (socket) => {
+          socket.setNoDelay(true);
+          socket.setKeepAlive(true, 10000);
+        });
+        return server;
+      };
 
-      if (this.tls) {
-        this.server = https.createServer({ ...this.tls, requestTimeout: 0 }, handler);
-      } else {
-        this.server = http.createServer({ requestTimeout: 0 }, handler);
-      }
-      this.server.on('connection', (socket) => {
-        socket.setNoDelay(true);
-        socket.setKeepAlive(true, 10000);
-      });
-
-      this.server.on('error', (err) => {
-        if (err.code === 'EADDRINUSE' && this.port === protocol.kDefaultPort) {
-          // If 53318 is temporarily held by a dynamic OS connection, fallback to 53328
-          this.port = 53328;
-          try {
-            this.server.listen(this.port, '0.0.0.0', () => {
-              const addr = this.server.address();
-              this.port = typeof addr === 'object' && addr ? addr.port : this.port;
-              if (this.selfDevice) this.selfDevice.port = this.port;
-              resolve({
-                port: this.port,
-                address: typeof addr === 'object' && addr ? addr.address : '0.0.0.0'
-              });
-            });
-            return;
-          } catch (retryErr) {
-            reject(retryErr);
+      let index = 0;
+      let settled = false;
+      const tryListen = () => {
+        if (settled) return;
+        if (index >= this.portCandidates.length) {
+          settled = true;
+          reject(Object.assign(new Error('No available transfer port'), { code: 'EADDRINUSE' }));
+          return;
+        }
+        const candidate = this.portCandidates[index++];
+        const server = createServer();
+        this.server = server;
+        const onError = (err) => {
+          server.removeListener('error', onError);
+          if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+            tryListen();
             return;
           }
-        }
-        reject(err);
-      });
-
-      this.server.listen(this.port, '0.0.0.0', () => {
-        const addr = this.server.address();
-        this.port = typeof addr === 'object' && addr ? addr.port : this.port;
-        if (this.selfDevice) this.selfDevice.port = this.port;
-        resolve({
-          port: this.port,
-          address: typeof addr === 'object' && addr ? addr.address : '0.0.0.0'
+          settled = true;
+          reject(err);
+        };
+        server.once('error', onError);
+        server.listen(candidate, '0.0.0.0', () => {
+          server.removeListener('error', onError);
+          if (settled) return;
+          settled = true;
+          const addr = server.address();
+          this.port = typeof addr === 'object' && addr ? addr.port : candidate;
+          if (this.selfDevice) this.selfDevice.port = this.port;
+          server.on('error', (err) => {
+            console.error('[TransferGateway] Server error:', err.message);
+          });
+          this.sessionSweepTimer = setInterval(
+            () => this.pruneExpiredSessions(),
+            Math.min(60000, Math.max(1000, this.sessionTtlMs))
+          );
+          if (this.sessionSweepTimer.unref) this.sessionSweepTimer.unref();
+          resolve({
+            port: this.port,
+            address: typeof addr === 'object' && addr ? addr.address : '0.0.0.0'
+          });
         });
-      });
+      };
+      tryListen();
     });
   }
 
@@ -285,6 +321,10 @@ class TransferGateway {
    * @returns {Promise<void>}
    */
   stop() {
+    if (this.sessionSweepTimer) {
+      clearInterval(this.sessionSweepTimer);
+      this.sessionSweepTimer = null;
+    }
     return new Promise((resolve) => {
       const waitStreamsClosed = () => {
         if (this.activeWriteStreams.size === 0) {
@@ -313,6 +353,63 @@ class TransferGateway {
         this.server.closeAllConnections();
       }
     });
+  }
+
+  /**
+   * Remove a session, its metrics/digests, active write streams, and partial files.
+   * Safe to call for unknown sessions.
+   * @param {string} sessionId
+   * @returns {{ ok: boolean, sessionId: string, removedFiles: string[] }}
+   */
+  cancelSession(sessionId) {
+    if (!isSafeId(sessionId)) return { ok: false, sessionId: String(sessionId || ''), removedFiles: [] };
+    const session = this.activeSessions.get(sessionId);
+    this.activeSessions.delete(sessionId);
+    this.sessionMetrics.delete(sessionId);
+
+    const digestPrefix = `${sessionId}:`;
+    for (const key of [...this.streamDigests.keys()]) {
+      if (key.startsWith(digestPrefix)) this.streamDigests.delete(key);
+    }
+
+    for (const [stream, owner] of [...this.streamSessions]) {
+      if (owner !== sessionId) continue;
+      this.streamSessions.delete(stream);
+      this.activeWriteStreams.delete(stream);
+      stream.destroy();
+    }
+
+    const removedFiles = [];
+    for (const file of Array.isArray(session && session.files) ? session.files : []) {
+      if (!file || !isSafeId(file.fileId)) continue;
+      const partPath = path.join(this.storageDir, `${file.fileId}${protocol.kPartialSuffix}`);
+      try {
+        if (fs.existsSync(partPath)) {
+          fs.unlinkSync(partPath);
+          removedFiles.push(file.fileId);
+        }
+      } catch (err) {
+        logCallbackError('cancel partial-file cleanup', err);
+      }
+    }
+    return { ok: true, sessionId, removedFiles };
+  }
+
+  /**
+   * Cancel sessions that have had no activity for `sessionTtlMs`.
+   * @param {number} [now]
+   * @returns {number} Number of sessions removed.
+   */
+  pruneExpiredSessions(now = Date.now()) {
+    let removed = 0;
+    for (const [sessionId, session] of [...this.activeSessions]) {
+      const lastActivity = Number(session.lastActivityAt || session.createdAt) || 0;
+      if (lastActivity > 0 && now - lastActivity > this.sessionTtlMs) {
+        this.cancelSession(sessionId);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   /**
@@ -582,6 +679,27 @@ class TransferGateway {
           sendJson(res, 400, { error: 'Invalid session request' });
           return;
         }
+        let requiredBytes = 0;
+        for (const file of sessionFiles) {
+          const declaredSize = Math.max(0, Number(file.fileSize) || 0);
+          const partPath = path.join(this.storageDir, `${file.fileId}${protocol.kPartialSuffix}`);
+          let existingBytes = 0;
+          try {
+            if (fs.existsSync(partPath)) existingBytes = fs.statSync(partPath).size;
+          } catch (err) {
+            logCallbackError('session disk check', err);
+          }
+          requiredBytes += Math.max(0, declaredSize - existingBytes);
+        }
+        if (!fsService.hasDiskSpace(this.storageDir, requiredBytes, this.minFreeBytes)) {
+          sendJson(res, 507, {
+            error: 'Not enough free disk space',
+            requiredBytes,
+            freeBytes: fsService.getFreeDiskSpace(this.storageDir)
+          });
+          return;
+        }
+
         // A session from a remembered (paired) device carries its token; the host
         // may then accept it without asking again.
         const sender = this.getAccessRecord(this.getRequestToken(req, url));
@@ -610,7 +728,8 @@ class TransferGateway {
 
           this.activeSessions.set(sessionReq.sessionId, {
             ...sessionReq,
-            createdAt: Date.now()
+            createdAt: Date.now(),
+            lastActivityAt: Date.now()
           });
 
           this.sessionMetrics.set(sessionReq.sessionId, {
@@ -659,6 +778,7 @@ class TransferGateway {
           sendJson(res, 403, { error: 'Unknown or unapproved session/file' });
           return;
         }
+        session.lastActivityAt = Date.now();
         if (!Number.isFinite(offset) || offset < 0) {
           req.resume();
           sendJson(res, 400, { error: 'Invalid x-offset header' });
@@ -699,8 +819,10 @@ class TransferGateway {
           highWaterMark: WRITE_BUFFER_BYTES
         });
         this.activeWriteStreams.add(writeStream);
+        this.streamSessions.set(writeStream, sessionId);
         writeStream.once('close', () => {
           this.activeWriteStreams.delete(writeStream);
+          this.streamSessions.delete(writeStream);
         });
 
         let bytesWritten = 0;
@@ -738,6 +860,7 @@ class TransferGateway {
 
         req.on('data', (chunk) => {
           if (failed) return;
+          session.lastActivityAt = Date.now();
           bytesWritten += chunk.length;
           if (exceedsLimits(bytesWritten)) {
             fail(413, 'Upload exceeds the allowed size');
@@ -890,9 +1013,12 @@ class TransferGateway {
       if (pathname === '/v1/cancel' && method === 'POST') {
         const body = await this.readJsonBody(req);
         const { sessionId } = body || {};
-        this.activeSessions.delete(sessionId);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, sessionId }));
+        if (!isSafeId(sessionId)) {
+          sendJson(res, 400, { error: 'Invalid session id' });
+          return;
+        }
+        const result = this.cancelSession(sessionId);
+        sendJson(res, 200, result);
         return;
       }
 

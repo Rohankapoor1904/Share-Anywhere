@@ -1405,6 +1405,19 @@
       }
       return '';
     };
+    // Register real dropped/picked File objects with the main process before
+    // the control API will read them from disk.
+    if (window.electronAPI && typeof window.electronAPI.stageFiles === 'function') {
+      const realFiles = Array.from(files).filter((f) => typeof File !== 'undefined' && f instanceof File);
+      if (realFiles.length > 0) {
+        try {
+          await window.electronAPI.stageFiles(realFiles);
+        } catch (err) {
+          showToast(`Couldn't read the selected files: ${err.message}`, 'error');
+          return;
+        }
+      }
+    }
     const filePayloads = Array.from(files).map((f) => ({
       path: getPath(f),
       name: f.name,

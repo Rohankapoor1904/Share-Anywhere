@@ -9,12 +9,24 @@
 ## Session Handoff (Read First)
 - **Resume point:** `docs/audit/SESSION_HANDOFF.md`
 - **Latest audit:** integration entry in `docs/audit/change_log.md`
-- **Verified state:** type-check and lint exit 0; 21/21 unit suites (170/170); 9/9 integration suites (67/67).
-- **Status:** offline/Nearby features are implemented; audit hardening is partially integrated. P0 gaps remain (BLE, TLS, Android LocalSend receive, iOS, desktop path allowlist, receive-session cleanup, native commit memory).
+- **Verified state:** type-check and lint exit 0; 22/22 unit suites (178/178); 9/9 integration suites (78/78).
+- **Status:** offline/Nearby features are implemented; audit hardening is partially integrated. P0-5 (desktop send path allowlist), P0-6 (JS/Node receive-session cleanup), and P0-8 (Node/desktop gateway startup + disk checks) are resolved. Remaining P0 gaps: BLE, TLS, Android LocalSend receive, iOS, native Kotlin cancel/expiry, native commit memory.
 - **Blocked verification:** `detox` is not installed; Java/Android SDK and a Windows host are unavailable here.
 
 ## Current State
 - **Status**: feature-complete on the existing main line, but security hardening is PARTIAL. See the handoff for P0 gaps.
+- **Desktop send path allowlist (2026-12-15, P0-5)**:
+  - `DesktopEngine.allowedSendPaths` holds canonical paths registered by the native file dialog (`desktop/main.js`) or by real dropped/picked `File` objects (`desktop/preload.js:stageFiles`).
+  - `/api/send` and `sendFilesToPeer()` reject unregistered paths with `403` / `ESENDPATH` before creating a transfer.
+  - Paths are canonicalized with `fs.realpathSync.native` at both registration and authorization, so symlink retargeting cannot widen access.
+  - Verified by `test/unit/desktopEngine.test.js` and `test/integration/desktopStream.integration.test.js` (real control-server socket).
+- **Receive-session cleanup + gateway startup (2026-12-15, P0-6/P0-8)**:
+  - `ReceiveController` sweeps idle sessions and clears state on completion/failure; `LocalShareNode.stop()` disposes its timer.
+  - `TransferGateway` and `LocalSendGateway` expose `cancelSession()`/`pruneExpiredSessions()`, delete partial files, and validate cancel requests.
+  - `SendController.cancelTransfer()` posts to the receiver's cancel endpoint; send failures also notify the receiver.
+  - Gateways try bounded alternate ports, LocalSend discovery advertises the actual HTTP port, and sessions are rejected with `507` when free space plus a 64 MiB reserve is insufficient.
+  - Verified by `test/unit/receiveController.test.js`, `test/unit/sendController.test.js`, `test/unit/fsService.test.js`, `test/integration/transfer.integration.test.js`, and `test/integration/localsend.integration.test.js`.
+  - Kotlin `/v1/cancel`, native expiry sweep, native disk admission, BLE, TLS, Android LocalSend receive, iOS, and native commit memory remain BLOCKED (no SDK/device here).
 - **Offline Sharing: PC without Wi-Fi (2026-11-25)** (see `docs/architecture/offline-sharing.md` §2):
   - Phone `OfflinePcModule.kt` runs a BLE GATT bootstrap (ECDH P-256 → 6-digit code → AES-GCM credentials) and starts a Local-Only Hotspot.
   - The PC renderer uses Web Bluetooth; the engine (`offline-bootstrap.js`, `offline-session.js`, `wifi-join.js` netsh) joins the hotspot and opens the normal live link. The Wi-Fi is restored on disconnect or shutdown.
@@ -116,8 +128,8 @@
   - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (31.85 MB, SHA256: `1FB671C72B3DF2FE222A43DC2886E09630C9C3061E085A339275C571FE4D23AF`)
   - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (83.56 MB, SHA256: `7830CE998E1E385F8D8F1310F6916F4652B8A24268D9CB65D18C6311003DED09`)
 - **Test Suite**:
-  - Unit Tests: 165/165 passing across 21 suites (`npm test`).
-  - Integration Tests: 66/66 passing across 9 suites on real sockets (`npm run test:integration`).
+  - Unit Tests: 178/178 passing across 22 suites (`npm test`).
+  - Integration Tests: 78/78 passing across 9 suites on real sockets (`npm run test:integration`).
   - Android JUnit Tests: 17/17 passing (`./gradlew :app:testDebugUnitTest`, incl. `BootstrapCryptoTest` 7/7 and `MediaCategoryClassifierTest` 5/5).
   - Linter: ESLint passing with 0 warnings and 0 errors (`npm run lint`).
   - Type-Check: TypeScript checkJs passing with 0 errors (`npm run type-check`).

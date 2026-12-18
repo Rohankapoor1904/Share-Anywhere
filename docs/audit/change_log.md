@@ -1409,3 +1409,124 @@ This file tracks every modification made across the codebase, recording exact ta
 - `npm test -- --runInBand`: 21/21 suites, 170/170 tests passing.
 - `npm run test:integration -- --runInBand`: 9/9 suites, 67/67 tests passing.
 - Kotlin/Gradle: not run in this environment (no Java/Android SDK).
+
+---
+
+## [Security Fix] Desktop send path allowlist (SESSION_HANDOFF P0-5)
+- **Date**: 2026-12-15
+- **Trigger**: `docs/audit/SESSION_HANDOFF.md` P0-5: `/api/send` accepted caller-supplied absolute paths, so a compromised renderer could exfiltrate any file readable by the user.
+
+### Exact Target & Location
+1. **`desktop/engine/desktop-node.js`**
+   - Line 70: added `MAX_ALLOWED_SEND_PATHS = 2048`.
+   - Lines 214-221: constructor initializes `allowedSendPaths` as a `Set` of canonical paths.
+   - Lines 323-385: added `canonicalSendPath()`, `allowSendPaths()`, `resolveAllowedSendPath()`, and `isSendPathAllowed()`; paths are resolved with `fs.realpathSync.native`, must be regular files, and the set is bounded.
+   - Lines 1374-1391: `/api/send` now returns `403` with the validation message when `sendFilesToPeer` throws `ESENDPATH`; other errors still reach the server-level `500` handler.
+   - Lines 2077-2090: `sendFilesToPeer()` validates every file path against the allowlist before creating a transfer entry, then reads the authorized canonical path instead of the renderer-supplied path.
+2. **`desktop/main.js`**
+   - Lines 552-555: `dialog:openFiles` registers the native dialog selections with `engine.allowSendPaths()`.
+   - Lines 574-582: added `files:allowSendPaths` IPC handler that delegates to `engine.allowSendPaths()`.
+3. **`desktop/preload.js`**
+   - Lines 8-14: added `stageFiles(files)`, which maps real `File` objects through `webUtils.getPathForFile()` and sends only non-empty paths to the main process. The renderer cannot submit arbitrary path strings through this bridge.
+4. **`desktop/public/app.js`**
+   - Lines 1408-1420: `sendFilesDirectlyToPeer()` registers dropped or file-input `File` objects via `stageFiles()` before posting to `/api/send`.
+5. **Tests**
+   - `test/unit/desktopEngine.test.js` lines 158-179: allowlist accepts regular files, rejects directories/missing paths/non-strings, and `sendFilesToPeer` rejects unselected paths with `ESENDPATH`.
+   - `test/integration/desktopStream.integration.test.js` lines 8-15, 80-129: real control-server socket tests prove an unselected path gets `403` with no transfer, while a selected path transfers byte-identically to a real receiver.
+6. **Documentation**
+   - `docs/audit/SESSION_HANDOFF.md`: marked P0-5 resolved and recorded the allowlist decision.
+   - `BRAIN.md`: updated the verified state and remaining P0 list.
+   - `docs/architecture/overview.md` lines 57-62: documented `stageFiles()` and the `/api/send` allowlist.
+
+### Why It Was Changed
+The control token prevents unrelated local processes from calling the API, but the renderer itself is exposed to content from other devices. Allowing arbitrary absolute paths turned a renderer compromise into arbitrary local file exfiltration. The app now only reads files the user explicitly picked in the native dialog or dropped/picked as real `File` objects. Symlinks are resolved before authorization so an approved path cannot be retargeted later.
+
+### Impact & Guidance
+- `/api/send` returns `403 {"error":"Refusing to send ... choose it in the app first"}` for paths that were not user-selected.
+- Native dialog selections and drag-and-drop/file-picker selections continue to work unchanged.
+- The allowlist is per-process and bounded to 2048 canonical paths.
+- The renderer still needs the per-launch control token; this change is defense in depth, not a replacement for it.
+
+### Verification Evidence
+- `npx jest test/unit/desktopEngine.test.js --runInBand`: 16/16 passed.
+- `npx jest --config jest.integration.config.js --runInBand test/integration/desktopStream.integration.test.js`: 4/4 passed, including real control-server `403` and byte-identical send.
+- Full `npm run type-check`: exit 0.
+- Full `npm run lint`: exit 0, 0 warnings.
+- Full `npm test -- --runInBand`: 21/21 suites, 172/172 tests passed.
+- Full `npm run test:integration -- --runInBand`: 9/9 suites, 69/69 tests passed.
+
+---
+
+## [Security/Reliability Fix] Receive-session expiry, cancel cleanup, gateway port fallback, and disk admission (P0-6/P0-8)
+- **Date**: 2026-12-15
+- **Trigger**: `docs/audit/SESSION_HANDOFF.md` P0-6 (receive sessions leak state/partial files) and P0-8 (single-port fallback, LocalSend discovery port mismatch, no free-space admission).
+
+### Exact Target & Location
+1. **`nodejs-assets/nodejs-project/fs-service.js`**
+   - Lines 612-627: added `getFreeDiskSpace(targetPath)` using `fs.statfsSync`; returns `null` when the platform cannot report free space.
+   - Lines 629-643: added `hasDiskSpace(targetPath, requiredBytes, reserveBytes)`; unknown free space is treated as sufficient.
+   - Lines 700-701: exported both helpers.
+2. **`nodejs-assets/nodejs-project/transfer-gateway.js`**
+   - Lines 27-29: added `TRANSFER_PORT_FALLBACKS = [53318, 53328, 53338]`, `DEFAULT_SESSION_TTL_MS = 10 min`, `DEFAULT_DISK_RESERVE_BYTES = 64 MiB`.
+   - Lines 176-188: constructor accepts `portCandidates`, `minFreeBytes`, and `sessionTtlMs`.
+   - Lines 232-238: added `streamSessions` (write stream → session id) and `sessionSweepTimer`.
+   - Lines 249-317: `start()` now tries each candidate on `EADDRINUSE`/`EACCES`, advertises the bound port, and starts an unref'd sweep timer.
+   - Lines 323-327: `stop()` clears the sweep timer.
+   - Lines 358-396: `cancelSession()` deletes session/metrics/digests, destroys active streams, and removes `.localshare.part` files.
+   - Lines 398-413: `pruneExpiredSessions()` cancels sessions whose `lastActivityAt` exceeds the TTL.
+   - Lines 682-701: `/v1/session` sums declared bytes minus existing partial bytes and returns `507` when `hasDiskSpace()` fails.
+   - Lines 729-736: accepted sessions store `createdAt` and `lastActivityAt`.
+   - Lines 781, 822-825, 861-864: chunk/stream requests update activity, and write streams are mapped to their session.
+   - Lines 1012-1021: `/v1/cancel` validates the session id and returns `cancelSession()`'s removed-file list.
+3. **`nodejs-assets/nodejs-project/localsend-gateway.js`**
+   - Lines 9-14: added HTTP port fallbacks (`53317/53327/53337`), session cap (64), TTL (10 min), disk reserve (64 MiB), and safe-id pattern.
+   - Lines 45-58: constructor accepts `portCandidates`, `discoveryPort`, `minFreeBytes`, and `sessionTtlMs`.
+   - Lines 68-75: added `uploadStreams`, `uploadPaths`, and `sessionSweepTimer`.
+   - Lines 85-118: `start()` starts the sweep timer after HTTP/multicast startup; `stop()` clears it and cancels remaining sessions so partial files do not survive shutdown.
+   - Lines 132-190: `startHttpServer()` tries each candidate and records the bound port.
+   - Lines 220, 233-269: UDP discovery binds the fixed `discoveryPort`; `buildAnnouncement()` advertises the actual HTTP `port`.
+   - Lines 276-353: `releaseUpload()`, `cancelSession()`, and `pruneExpiredSessions()` track/destroy streams and delete partial destination files.
+   - Lines 312-357: `prepare-upload` returns `507` before prompting when bytes plus reserve do not fit, and caps active sessions at 64 with `429`.
+   - Lines 462, 473-497: uploads stamp activity and track streams/paths; `data` events refresh the idle timer.
+   - Lines 498-532: finish/abort/error paths release tracking; aborted/failed uploads delete the partial file.
+   - Lines 536-546: `/api/localsend/v2/cancel` validates the session id and returns the cancel result.
+4. **`src/engine/receiveController.js`**
+   - Lines 36-52: constructor accepts `sessionTtlMs` (default 10 min) and starts an unref'd prune timer.
+   - Lines 91-97: accepted sessions store `receivedAt`/`lastActivityAt`.
+   - Lines 139-142: chunk progress refreshes `lastActivityAt`.
+   - Lines 158-160: successful file receipt clears the tracked session.
+   - Lines 193-213: `pruneExpiredSessions()` drops idle sessions and emits `TRANSFER_FAILED` with `Session expired`.
+   - Lines 215-222: `dispose()` clears the timer and map.
+5. **`src/engine/LocalShareNode.js`**
+   - Line 707: `stop()` calls `receiveController.dispose()`.
+6. **`src/engine/sendController.js`**
+   - Lines 118-119, 134-142: active transfers now carry optional `cancelUrl`/`remoteSessionId`; user cancel notifies the receiver.
+   - Lines 145-161: `_notifyRemoteCancel()` posts the session id (best effort; failures are logged, not swallowed silently).
+   - Lines 196-197, 285-286, 327-330: native sends record the receiver's `/v1/cancel` URL and notify on non-user failure.
+   - Lines 436-438, 490-492, 528-531: LocalSend sends record `/api/localsend/v2/cancel` and notify on non-user failure.
+7. **Tests**
+   - `test/unit/fsService.test.js`: real free-space and `hasDiskSpace()` assertions.
+   - `test/unit/receiveController.test.js`: idle-session prune and completion cleanup.
+   - `test/unit/sendController.test.js`: real HTTP server receives `_notifyRemoteCancel()` and `cancelTransfer()` posts.
+   - `test/integration/transfer.integration.test.js`: real-socket `/v1/cancel`, prune, `507` disk refusal, and busy-port fallback.
+   - `test/integration/localsend.integration.test.js`: announcement port, busy-port fallback, `507` refusal, in-flight cancel cleanup, and idle prune.
+8. **Documentation**
+   - `docs/architecture/overview.md`: gateway port fallback, discovery port behavior, disk admission, and cancel/expiry.
+   - `docs/audit/SESSION_HANDOFF.md`: P0-6 (JS/Node) and P0-8 marked resolved; Kotlin cancel/expiry remains BLOCKED.
+   - `BRAIN.md`: verified state, counts, and remaining blocked work.
+
+### Why It Was Changed
+A receiver that never sees another packet kept session maps, metrics, and `.localshare.part` files forever. A sender that aborted could not tell the receiver to clean up. The gateways also fell back only one port and LocalSend advertised the fixed UDP port even when HTTP moved, so discovery could point at a dead port. Finally, session admission counted bytes but never checked whether the disk could hold them, so a large transfer could fail halfway with `ENOSPC`.
+
+### Impact & Guidance
+- Cancelled or failed transfers now leave no receiver-side session or partial file in the JS/Node gateways.
+- Idle sessions are swept after 10 minutes by default; `sessionTtlMs` can override it.
+- `507` means "not enough disk space"; the body includes `requiredBytes` and `freeBytes`.
+- LocalSend discovery still uses UDP `53317`; the announcement's `port` is the actual HTTP port.
+- Kotlin `TransferServerModule` still has no `/v1/cancel`, expiry sweep, or disk admission. That work remains BLOCKED until an Android SDK/device is available.
+
+### Verification Evidence
+- `npm run type-check`: exit 0.
+- `npm run lint`: exit 0, 0 warnings.
+- `npm test -- --runInBand`: 22/22 suites, 178/178 tests passed.
+- `npm run test:integration -- --runInBand`: 9/9 suites, 78/78 tests passed.

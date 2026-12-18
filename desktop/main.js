@@ -549,6 +549,10 @@ if (!gotTheLock) {
     if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
       return [];
     }
+    // The native dialog is the only place the user grants read access to local files.
+    if (engine && typeof engine.allowSendPaths === 'function') {
+      engine.allowSendPaths(result.filePaths);
+    }
     return result.filePaths.map((fp) => {
       try {
         const stat = fs.statSync(fp);
@@ -569,6 +573,13 @@ if (!gotTheLock) {
         };
       }
     });
+  });
+
+  // Drag-and-drop files are resolved by the preload bridge from real File
+  // objects, so a page cannot turn an arbitrary string into a readable path.
+  ipcMain.handle('files:allowSendPaths', async (_event, paths) => {
+    if (!engine || typeof engine.allowSendPaths !== 'function') return [];
+    return engine.allowSendPaths(Array.isArray(paths) ? paths : []);
   });
 
   ipcMain.handle('dialog:openFolder', async () => {

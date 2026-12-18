@@ -152,4 +152,17 @@ describe('PC Filesystem Service (real disk I/O)', () => {
     expect(Array.isArray(res.entries)).toBe(true);
     expect(res.entries.length).toBeGreaterThan(0);
   });
+
+  test('getFreeDiskSpace reports a non-negative number for a real directory', () => {
+    const free = fsService.getFreeDiskSpace(root);
+    expect(free === null || (typeof free === 'number' && free >= 0)).toBe(true);
+  });
+
+  test('hasDiskSpace accepts a small requirement and rejects an impossible one', () => {
+    expect(fsService.hasDiskSpace(root, 0, 0)).toBe(true);
+    const free = fsService.getFreeDiskSpace(root);
+    if (free !== null) {
+      expect(fsService.hasDiskSpace(root, Number.MAX_SAFE_INTEGER, 0)).toBe(false);
+    }
+  });
 });

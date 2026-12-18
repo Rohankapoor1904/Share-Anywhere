@@ -33,14 +33,23 @@ export class ReceiveController {
    * @param {import('./EngineEvents').EngineEventEmitter} options.events
    * @param {import('./trustStore').TrustStore} options.trustStore
    * @param {import('./pairing').PairingEngine} options.pairing
+   * @param {number} [options.sessionTtlMs] - Idle incoming sessions older than this are dropped.
    */
-  constructor({ events, trustStore, pairing }) {
+  constructor({ events, trustStore, pairing, sessionTtlMs = 10 * 60 * 1000 }) {
     this.events = events;
     this.trustStore = trustStore;
     this.pairing = pairing;
+    this.sessionTtlMs = Number.isFinite(sessionTtlMs) && sessionTtlMs > 0
+      ? sessionTtlMs
+      : 10 * 60 * 1000;
 
     /** @type {Map<string, object>} */
     this.incomingSessions = new Map();
+    this.pruneTimer = setInterval(
+      () => this.pruneExpiredSessions(),
+      Math.min(60000, Math.max(1000, this.sessionTtlMs))
+    );
+    if (this.pruneTimer.unref) this.pruneTimer.unref();
   }
 
   /**
@@ -80,7 +89,12 @@ export class ReceiveController {
     }
 
     if (result.action === 'accept') {
-      this.incomingSessions.set(sessionReq.sessionId, sessionReq);
+      const now = Date.now();
+      this.incomingSessions.set(sessionReq.sessionId, {
+        ...sessionReq,
+        receivedAt: now,
+        lastActivityAt: now
+      });
       this.events.emit(EngineEventType.TRANSFER_QUEUED, {
         sessionId: sessionReq.sessionId,
         fileName: sessionReq.files && sessionReq.files.length === 1
@@ -124,6 +138,8 @@ export class ReceiveController {
    */
   handleChunkProgress(payload) {
     const { sessionId, fileId, fileName, transferredBytes, totalBytes, speed, direction, status } = payload;
+    const session = this.incomingSessions.get(sessionId);
+    if (session) session.lastActivityAt = Date.now();
     this.events.emit(EngineEventType.TRANSFER_PROGRESS, {
       sessionId,
       fileId,
@@ -141,6 +157,7 @@ export class ReceiveController {
    */
   handleFileReceived(payload) {
     const { sessionId, fileId, fileName, savedPath, fileSize, totalBytes } = payload;
+    this.incomingSessions.delete(sessionId);
     logger.info(`File ${fileName} successfully received and verified at ${savedPath}`);
     this.events.emit(EngineEventType.TRANSFER_COMPLETED, {
       sessionId,
@@ -171,6 +188,37 @@ export class ReceiveController {
       errorMessage,
       direction: 'receive'
     });
+  }
+
+  /**
+   * Drop incoming sessions that have had no progress for `sessionTtlMs`.
+   * @param {number} [now]
+   * @returns {number} Number of sessions dropped.
+   */
+  pruneExpiredSessions(now = Date.now()) {
+    let removed = 0;
+    for (const [sessionId, session] of [...this.incomingSessions]) {
+      const lastActivity = Number(session.lastActivityAt || session.receivedAt) || 0;
+      if (lastActivity > 0 && now - lastActivity > this.sessionTtlMs) {
+        this.incomingSessions.delete(sessionId);
+        this.events.emit(EngineEventType.TRANSFER_FAILED, {
+          sessionId,
+          errorMessage: 'Session expired',
+          direction: 'receive'
+        });
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** Stop the expiry timer when the engine shuts down. */
+  dispose() {
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
+    }
+    this.incomingSessions.clear();
   }
 }
 

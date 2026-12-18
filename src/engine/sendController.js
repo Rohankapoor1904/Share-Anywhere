@@ -115,7 +115,7 @@ export class SendController {
     this.selfDevice = selfDevice;
     this.nearby = nearby || null;
 
-    /** @type {Map<string, { abortController: AbortController, isCancelled: boolean }>} */
+    /** @type {Map<string, { abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }>} */
     this.activeTransfers = new Map();
   }
 
@@ -131,14 +131,34 @@ export class SendController {
         logger.warn('Failed to invoke native cancelSession:', err.message);
       }
     }
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string } | undefined} */
     const active = this.activeTransfers.get(sessionId);
     if (active) {
       active.isCancelled = true;
       active.abortController.abort();
+      if (active.cancelUrl) this._notifyRemoteCancel(active.cancelUrl, active.remoteSessionId);
       this.activeTransfers.delete(sessionId);
       this.events.emit(EngineEventType.TRANSFER_CANCELLED, { sessionId });
       logger.info(`Transfer session ${sessionId} cancelled by user`);
     }
+  }
+
+  /**
+   * Tell the receiver to drop its session and partial files. Best effort: the
+   * local transfer is already aborted, so a failed notification must not throw.
+   * @param {string} cancelUrl
+   * @param {string} [remoteSessionId]
+   */
+  _notifyRemoteCancel(cancelUrl, remoteSessionId) {
+    const body = remoteSessionId ? JSON.stringify({ sessionId: remoteSessionId }) : undefined;
+    const options = { method: 'POST', keepalive: true };
+    if (body) {
+      options.headers = { 'Content-Type': 'application/json' };
+      options.body = body;
+    }
+    fetch(cancelUrl, options).catch((err) => {
+      logger.warn('Failed to notify peer about cancellation:', err.message);
+    });
   }
 
   /**
@@ -173,7 +193,9 @@ export class SendController {
   async _sendNative(peer, files) {
     const sessionId = `tx-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
     const abortController = new AbortController();
-    this.activeTransfers.set(sessionId, { abortController, isCancelled: false });
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }} */
+    const activeTransfer = { abortController, isCancelled: false };
+    this.activeTransfers.set(sessionId, activeTransfer);
 
     // Verify pinned certificate fingerprint if peer has advertised one
     if (peer.fingerprint) {
@@ -260,6 +282,8 @@ export class SendController {
       }
 
       const resumeOffsets = sessionResp.resume || {};
+      activeTransfer.remoteSessionId = sessionId;
+      activeTransfer.cancelUrl = `${baseUrl}/v1/cancel`;
       // Receivers that advertise `stream` take each file as one continuous upload.
       const useStream = sessionResp.stream === true;
 
@@ -301,6 +325,9 @@ export class SendController {
       logger.info(`Send session ${sessionId} completed successfully`);
     } catch (err) {
       this.activeTransfers.delete(sessionId);
+      if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
+        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId);
+      }
       if (abortController.signal.aborted) {
         throw new TransferCancelledError(sessionId);
       }
@@ -406,7 +433,9 @@ export class SendController {
   async _sendLocalSend(peer, files) {
     const sessionId = `ls-tx-${Date.now()}`;
     const abortController = new AbortController();
-    this.activeTransfers.set(sessionId, { abortController, isCancelled: false });
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }} */
+    const activeTransfer = { abortController, isCancelled: false };
+    this.activeTransfers.set(sessionId, activeTransfer);
 
     const baseUrl = `http://${peer.address}:${peer.port || 53317}`;
     const filesMap = {};
@@ -458,6 +487,9 @@ export class SendController {
       const prepData = await prepareRes.json();
       const remoteSessionId = prepData.sessionId;
       const fileTokens = prepData.files || {};
+      activeTransfer.remoteSessionId = remoteSessionId;
+      activeTransfer.cancelUrl =
+        `${baseUrl}/api/localsend/v2/cancel?sessionId=${encodeURIComponent(remoteSessionId)}`;
 
       // 2. Upload each file
       for (const [fileId, fileMeta] of Object.entries(filesMap)) {
@@ -494,6 +526,9 @@ export class SendController {
       });
     } catch (err) {
       this.activeTransfers.delete(sessionId);
+      if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
+        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId);
+      }
       if (abortController.signal.aborted) {
         throw new TransferCancelledError(sessionId);
       }

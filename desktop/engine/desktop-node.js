@@ -66,6 +66,8 @@ const fsService = require('../../nodejs-assets/nodejs-project/fs-service');
 const CONTROL_COOKIE = 'localshare_control';
 const CONTROL_TOKEN_HEADER = 'x-localshare-control-token';
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
+// Bound the renderer-controlled allowlist so a stuck page cannot grow it forever.
+const MAX_ALLOWED_SEND_PATHS = 2048;
 
 /**
  * Constant-time string comparison.
@@ -211,6 +213,12 @@ class DesktopEngine {
     this.transfers = [];
     this.sseClients = new Set();
     this.isScanning = false;
+    /**
+     * Canonical paths the user explicitly selected in the native dialog or
+     * dropped onto the window. `/api/send` may only read from this set.
+     * @type {Set<string>}
+     */
+    this.allowedSendPaths = new Set();
     /** @type {Map<string, (accepted: boolean) => void>} */
     this.pendingRequests = new Map();
     /** @type {Map<string, { resolve: (accepted: boolean) => void, timer: NodeJS.Timeout }>} */
@@ -310,6 +318,70 @@ class DesktopEngine {
     this.state.lastConnectedPeer = this.lastConnectedPeer;
     this.state.autoReconnect = this.autoReconnect;
     this.saveState();
+  }
+
+  /**
+   * Resolve a path to its real location so symlinks cannot point an approved
+   * selection at a different file later.
+   * @param {string} targetPath
+   * @returns {string} Canonical path, or an empty string when it cannot be resolved.
+   */
+  canonicalSendPath(targetPath) {
+    if (typeof targetPath !== 'string' || !targetPath) return '';
+    try {
+      return fs.realpathSync.native(path.resolve(targetPath));
+    } catch (err) {
+      logIgnored('resolve send path', err);
+      return '';
+    }
+  }
+
+  /**
+   * Register files the user explicitly picked or dropped. Only regular files
+   * are accepted; directories and missing paths are ignored.
+   * @param {string[]} paths
+   * @returns {string[]} Canonical paths that were added.
+   */
+  allowSendPaths(paths) {
+    const added = [];
+    for (const entry of Array.isArray(paths) ? paths : []) {
+      const real = this.canonicalSendPath(entry);
+      if (!real) continue;
+      let stat;
+      try {
+        stat = fs.statSync(real);
+      } catch (err) {
+        logIgnored('stat send path', err);
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      this.allowedSendPaths.add(real);
+      added.push(real);
+      if (this.allowedSendPaths.size > MAX_ALLOWED_SEND_PATHS) {
+        const oldest = this.allowedSendPaths.values().next().value;
+        this.allowedSendPaths.delete(oldest);
+      }
+    }
+    return added;
+  }
+
+  /**
+   * Return the canonical path when the user selected it, otherwise an empty string.
+   * @param {string} targetPath
+   * @returns {string}
+   */
+  resolveAllowedSendPath(targetPath) {
+    const real = this.canonicalSendPath(targetPath);
+    return real && this.allowedSendPaths.has(real) ? real : '';
+  }
+
+  /**
+   * True when the path was selected by the user and still resolves to a file.
+   * @param {string} targetPath
+   * @returns {boolean}
+   */
+  isSendPathAllowed(targetPath) {
+    return Boolean(this.resolveAllowedSendPath(targetPath));
   }
 
   async start() {
@@ -1306,9 +1378,15 @@ class DesktopEngine {
           res.end(JSON.stringify({ error: 'Missing peer or files' }));
           return;
         }
-        const result = await this.sendFilesToPeer(body.peer, body.files);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        try {
+          const result = await this.sendFilesToPeer(body.peer, body.files);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          if (err.code !== 'ESENDPATH') throw err;
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err.message }));
+        }
         return;
       }
 
@@ -1997,13 +2075,26 @@ class DesktopEngine {
   }
 
   async sendFilesToPeer(peer, fileList) {
+    const files = [];
+    for (const file of Array.isArray(fileList) ? fileList : []) {
+      const realPath = file ? this.resolveAllowedSendPath(file.path) : '';
+      if (!realPath) {
+        const name = file && typeof file.name === 'string' && file.name ? file.name : 'unknown file';
+        throw Object.assign(
+          new Error(`Refusing to send "${name}": choose it in the app first`),
+          { code: 'ESENDPATH' }
+        );
+      }
+      // Read the authorized canonical path, not the renderer-supplied one.
+      files.push({ ...file, path: realPath });
+    }
     const sessionId = `sess-${crypto.randomBytes(6).toString('hex')}`;
     const transferEntry = {
       id: sessionId,
       peer: peer.displayName || peer.address,
-      files: fileList.map((f) => f.name),
-      localPath: fileList.length === 1 ? fileList[0].path : '',
-      totalBytes: fileList.reduce((sum, f) => sum + (f.size || 0), 0),
+      files: files.map((f) => f.name),
+      localPath: files.length === 1 ? files[0].path : '',
+      totalBytes: files.reduce((sum, f) => sum + (f.size || 0), 0),
       bytesTransferred: 0,
       progress: 0,
       status: 'connecting',
@@ -2017,9 +2108,9 @@ class DesktopEngine {
         transferEntry.status = 'transferring';
         const isLocalSend = peer.platform === 'localsend' || peer.port === 53317;
         if (isLocalSend) {
-          await this.sendViaLocalSend(peer, fileList, transferEntry);
+          await this.sendViaLocalSend(peer, files, transferEntry);
         } else {
-          await this.sendViaLocalShare(peer, fileList, transferEntry, sessionId);
+          await this.sendViaLocalShare(peer, files, transferEntry, sessionId);
         }
         transferEntry.status = 'completed';
         transferEntry.progress = 100;

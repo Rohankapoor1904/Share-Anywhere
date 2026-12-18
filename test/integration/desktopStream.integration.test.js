@@ -5,6 +5,15 @@ const crypto = require('crypto');
 const { TransferGateway } = require('../../nodejs-assets/nodejs-project/transfer-gateway');
 const { DesktopEngine } = require('../../desktop/engine/desktop-node');
 
+async function waitFor(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
 describe('PC sender streams files to a receiver that supports it', () => {
   let engine;
   let gateway;
@@ -66,5 +75,56 @@ describe('PC sender streams files to a receiver that supports it', () => {
     for (const f of files) {
       expect(fs.readFileSync(path.join(storageDir, f.name)).equals(f.bytes)).toBe(true);
     }
+  });
+
+  test('control API refuses a file the user never selected', async () => {
+    engine.controlPort = 0;
+    const controlPort = await engine.startControlServer();
+    const secretPath = path.join(srcDir, 'secret.txt');
+    fs.writeFileSync(secretPath, 'do not send this');
+
+    const res = await fetch(`http://127.0.0.1:${controlPort}/api/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-localshare-control-token': engine.controlToken
+      },
+      body: JSON.stringify({
+        peer: { address: '127.0.0.1', port },
+        files: [{ name: 'secret.txt', path: secretPath, size: 17 }]
+      })
+    });
+
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body.error).toContain('choose it in the app first');
+    expect(engine.transfers).toHaveLength(0);
+  });
+
+  test('control API sends a file that was explicitly selected', async () => {
+    engine.controlPort = 0;
+    const controlPort = await engine.startControlServer();
+    const bytes = crypto.randomBytes(12345);
+    const srcPath = path.join(srcDir, 'picked.bin');
+    fs.writeFileSync(srcPath, bytes);
+    engine.allowSendPaths([srcPath]);
+
+    const res = await fetch(`http://127.0.0.1:${controlPort}/api/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-localshare-control-token': engine.controlToken
+      },
+      body: JSON.stringify({
+        peer: { address: '127.0.0.1', port, displayName: 'Receiver' },
+        files: [{ name: 'picked.bin', path: srcPath, size: bytes.length }]
+      })
+    });
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).status).toBe('started');
+    await waitFor(() => engine.transfers[0] && engine.transfers[0].status !== 'connecting' && engine.transfers[0].status !== 'transferring');
+    expect(engine.transfers[0].status).toBe('completed');
+    expect(fs.readFileSync(path.join(storageDir, 'picked.bin')).equals(bytes)).toBe(true);
   });
 });

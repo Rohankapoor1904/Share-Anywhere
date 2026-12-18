@@ -73,4 +73,46 @@ describe('ReceiveController Incoming Session Tests (§6, §8)', () => {
 
     expect(result.accepted).toBe(true);
   });
+
+  test('pruneExpiredSessions drops an idle session and emits a failure', async () => {
+    const { events, trustStore, controller } = buildController();
+    await trustStore.trust('stale-device', 'FP-STALE');
+    await controller.handleIncomingSession({
+      sessionId: 'sess-stale',
+      sender: { deviceId: 'stale-device', fingerprint: 'FP-STALE', displayName: 'Stale', port: 53318 },
+      files: [{ fileId: 'f-stale', fileName: 'stale.bin', fileSize: 10, sha256: 'x' }]
+    });
+    const session = controller.incomingSessions.get('sess-stale');
+    session.lastActivityAt = Date.now() - controller.sessionTtlMs - 1;
+
+    let failed = null;
+    events.on(EngineEventType.TRANSFER_FAILED, (payload) => { failed = payload; });
+
+    expect(controller.pruneExpiredSessions()).toBe(1);
+    expect(controller.incomingSessions.has('sess-stale')).toBe(false);
+    expect(failed).not.toBeNull();
+    expect(failed.sessionId).toBe('sess-stale');
+    expect(failed.errorMessage).toBe('Session expired');
+  });
+
+  test('handleFileReceived clears the tracked session', async () => {
+    const { trustStore, controller } = buildController();
+    await trustStore.trust('done-device', 'FP-DONE');
+    await controller.handleIncomingSession({
+      sessionId: 'sess-done',
+      sender: { deviceId: 'done-device', fingerprint: 'FP-DONE', displayName: 'Done', port: 53318 },
+      files: [{ fileId: 'f-done', fileName: 'done.bin', fileSize: 10, sha256: 'x' }]
+    });
+
+    controller.handleFileReceived({
+      sessionId: 'sess-done',
+      fileId: 'f-done',
+      fileName: 'done.bin',
+      savedPath: '/tmp/done.bin',
+      fileSize: 10,
+      totalBytes: 10
+    });
+
+    expect(controller.incomingSessions.has('sess-done')).toBe(false);
+  });
 });

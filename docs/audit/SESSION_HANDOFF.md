@@ -1,6 +1,6 @@
 # LocalShare — Session Handoff (main integration)
 
-**Last updated:** 2026-12-14  
+**Last updated:** 2026-12-15
 **Branch:** `main` (integrated on top of `origin/main` `fddf96b`)  
 **Project:** Share-Anywhere / LocalShare `1.2.84`
 
@@ -16,8 +16,8 @@
 |---|---|
 | `npm run type-check` | exit 0 |
 | `npm run lint` | exit 0 |
-| `npm test -- --runInBand` | 21 suites, **170/170 tests pass** |
-| `npm run test:integration -- --runInBand` | 9 suites, **67/67 tests pass** |
+| `npm test -- --runInBand` | 22 suites, **178/178 tests pass** |
+| `npm run test:integration -- --runInBand` | 9 suites, **78/78 tests pass** |
 | Gradle / Kotlin build | not run here: no Java/Android SDK |
 
 No real Android device, emulator, Windows host, or Wi-Fi peer was available.
@@ -85,29 +85,50 @@ No real Android device, emulator, Windows host, or Wi-Fi peer was available.
 - `app.json` still declares iOS local-network/BLE/camera configuration.
 - **Next:** implement iOS native modules or declare Android/desktop only.
 
-### P0-5. Desktop `/api/send` accepts arbitrary local paths
-- `desktop/engine/desktop-node.js` accepts caller-supplied absolute paths.
-- The control token blocks unrelated local processes, but a compromised renderer can still
-  exfiltrate arbitrary files.
-- **Next:** restrict paths to native-dialog selections or a staging directory.
+### P0-5. Desktop `/api/send` accepts arbitrary local paths — RESOLVED 2026-12-15
+- **Decision:** native-dialog / dropped-file allowlist. No staging copy.
+- `DesktopEngine` now keeps a bounded set of canonical paths registered by the native file
+  dialog or by real `File` objects dropped/picked in the renderer.
+- `/api/send` returns `403` before creating a transfer when any path is not in that set.
+- `fs.realpathSync.native` is applied both when registering and when authorizing, so a
+  symlink cannot be retargeted after approval.
+- Evidence: `test/unit/desktopEngine.test.js` (allowlist + `ESENDPATH`) and
+  `test/integration/desktopStream.integration.test.js` (real control-server `403` and
+  byte-identical allowed send).
 
-### P0-6. Receive sessions still leak native state
-- JS `ReceiveController` tracks incoming sessions but has no expiry sweep.
-- Native `TransferServerModule` has no `/v1/cancel`; stalled sessions keep `.part` files
-  and session maps until process restart.
-- **Next:** add a JS prune + native cancel endpoint that removes session state and partial
-  files.
+### P0-6. Receive sessions leak state — JS/Node RESOLVED 2026-12-15; Kotlin BLOCKED
+- **Resolved in JS/Node:**
+  - `ReceiveController` now stamps `receivedAt`/`lastActivityAt`, sweeps idle sessions every
+    `min(60s, TTL)`, emits `TRANSFER_FAILED` with `Session expired`, and clears state on
+    completion/failure. `LocalShareNode.stop()` calls `receiveController.dispose()`.
+  - `TransferGateway` has `cancelSession()`/`pruneExpiredSessions()`. `/v1/cancel` validates
+    the session id, removes metrics/digests, destroys active write streams, and deletes
+    `.localshare.part` files.
+  - `LocalSendGateway` has `cancelSession()`/`pruneExpiredSessions()`. It tracks active
+    upload streams and destination paths, deletes partial files on abort/error/cancel, and
+    `/api/localsend/v2/cancel` returns the removed file list.
+  - `SendController.cancelTransfer()` now posts to the receiver's cancel endpoint and also
+    notifies on send failure, so a cancelled transfer does not leave receiver state behind.
+- **Still BLOCKED:** Kotlin `TransferServerModule` has no `/v1/cancel` and no expiry sweep.
+  Implementing it requires the Android SDK/device to compile and verify; it must not be
+  claimed as done from this Node-only environment.
 
 ### P0-7. Native commit memory and locking
 - Chunk bodies are buffered in memory before being written.
 - Commit hashing holds session/commit locks for the whole hash.
 - **Next:** stream chunks to disk with a bounded buffer; hash outside the session lock.
 
-### P0-8. Gateway startup and disk checks
-- TransferGateway falls back only `53318 → 53328`; LocalSend only `53317 → 53327`.
-- LocalSend UDP still binds `53317` if HTTP moved.
-- Quotas count bytes but do not check free disk space.
-- **Next:** bounded multi-port fallback, advertise the actual port, and check free space.
+### P0-8. Gateway startup and disk checks — RESOLVED 2026-12-15 (Node/desktop gateways)
+- `TransferGateway` tries `53318`, `53328`, then `53338`; `LocalSendGateway` tries `53317`,
+  `53327`, then `53337`. `EADDRINUSE`/`EACCES` advances to the next candidate; any other
+  error rejects.
+- LocalSend UDP discovery stays on the fixed discovery port (`53317` by default) while the
+  announcement's `port` field carries the HTTP port actually bound.
+- `fs-service.js` adds `getFreeDiskSpace()` and `hasDiskSpace()`. Both gateways reject a
+  session with `507` when declared bytes plus a 64 MiB reserve exceed free space; LocalSend
+  also caps active sessions at 64 with a `429` response.
+- **Still BLOCKED:** Kotlin `TransferServerModule` disk-space admission and the iOS native
+  path were not changed (no SDK/device here).
 
 ---
 
@@ -177,4 +198,4 @@ No real Android device, emulator, Windows host, or Wi-Fi peer was available.
 2. TLS: implement real TLS or explicitly ship plaintext HTTP with disclosure?
 3. Android LocalSend: implement receive or remove the claim?
 4. iOS: implement native receive or declare unsupported?
-5. Desktop files: native-dialog allowlist or staging directory?
+5. ~~Desktop files: native-dialog allowlist or staging directory?~~ **Resolved:** native-dialog/dropped-file allowlist (P0-5).

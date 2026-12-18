@@ -154,4 +154,27 @@ describe('DesktopEngine Self-Discovery Filter Tests (§8)', () => {
     expect(engine.connectedPeer).toBeNull();
     expect(engine.userDisconnected).toBe(true);
   });
+
+  test('allowSendPaths accepts regular files and rejects directories, missing paths, and non-strings', () => {
+    const file = path.join(tmpDir, 'allowed.txt');
+    fs.writeFileSync(file, 'hello');
+
+    const added = engine.allowSendPaths([file, tmpDir, path.join(tmpDir, 'missing.txt'), 42]);
+
+    expect(added).toEqual([fs.realpathSync.native(file)]);
+    expect(engine.isSendPathAllowed(file)).toBe(true);
+    expect(engine.isSendPathAllowed(tmpDir)).toBe(false);
+    expect(engine.isSendPathAllowed(path.join(tmpDir, 'missing.txt'))).toBe(false);
+  });
+
+  test('sendFilesToPeer refuses a path the user never selected', async () => {
+    const file = path.join(tmpDir, 'secret.txt');
+    fs.writeFileSync(file, 'secret');
+
+    await expect(engine.sendFilesToPeer(
+      { address: '127.0.0.1', port: 1, displayName: 'Peer' },
+      [{ name: 'secret.txt', path: file, size: 6 }]
+    )).rejects.toMatchObject({ code: 'ESENDPATH' });
+    expect(engine.transfers).toHaveLength(0);
+  });
 });

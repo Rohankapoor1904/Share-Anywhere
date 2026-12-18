@@ -704,6 +704,7 @@ export class LocalShareNode {
     } catch (err) {
       logger.warn('Failed stopping foreground notification:', err.message);
     }
+    this.receiveController.dispose();
     this.events.removeAllListeners();
     logger.info('LocalShareNode stopped.');
   }
