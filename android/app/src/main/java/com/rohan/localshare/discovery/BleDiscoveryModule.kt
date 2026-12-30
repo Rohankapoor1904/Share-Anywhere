@@ -1,5 +1,6 @@
 package com.rohan.localshare.discovery
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
@@ -13,6 +14,8 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.ParcelUuid
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -39,9 +42,34 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
 
     override fun getName(): String = "BleDiscoveryModule"
 
+    private fun hasPermission(permission: String): Boolean {
+        return reactApplicationContext.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun truncateUtf8(input: String, maxBytes: Int): ByteArray {
+        val raw = input.toByteArray(Charsets.UTF_8)
+        if (raw.size <= maxBytes) return raw
+        var end = maxBytes
+        // Back up across UTF-8 continuation bytes (10xxxxxx) to avoid splitting a code point.
+        while (end > 0 && (raw[end].toInt() and 0xC0) == 0x80) {
+            end -= 1
+        }
+        return raw.copyOf(end)
+    }
+
+    override fun invalidate() {
+        stopAdvertisingInternal()
+        stopScanningInternal()
+        super.invalidate()
+    }
+
     @SuppressLint("MissingPermission")
     @ReactMethod
     fun startAdvertising(serviceUuidStr: String, payloadStr: String, promise: Promise) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasPermission(Manifest.permission.BLUETOOTH_ADVERTISE)) {
+            promise.reject("ERR_BLE_PERMISSION", "BLUETOOTH_ADVERTISE permission not granted")
+            return
+        }
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             promise.reject("ERR_BLE_DISABLED", "Bluetooth is disabled or unavailable")
@@ -67,10 +95,15 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 .setTimeout(0)
                 .build()
 
-            val data = AdvertiseData.Builder()
+            // Split UUID and serviceData across primary + scanResponse so each stays under 31 bytes.
+            val primaryData = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
                 .addServiceUuid(parcelUuid)
-                .addServiceData(parcelUuid, payloadStr.toByteArray(Charsets.UTF_8).take(20).toByteArray())
+                .build()
+
+            val scanResponseData = AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addServiceData(parcelUuid, truncateUtf8(payloadStr, 10))
                 .build()
 
             advertiseCallback = object : AdvertiseCallback() {
@@ -79,11 +112,14 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 }
 
                 override fun onStartFailure(errorCode: Int) {
+                    advertiseCallback = null
                     promise.reject("ERR_BLE_ADV_FAILED", "BLE advertise failed with code: $errorCode")
                 }
             }
 
-            advertiser?.startAdvertising(settings, data, advertiseCallback)
+            advertiser?.startAdvertising(settings, primaryData, scanResponseData, advertiseCallback)
+        } catch (e: SecurityException) {
+            promise.reject("ERR_BLE_PERMISSION", e.localizedMessage, e)
         } catch (e: Exception) {
             promise.reject("ERR_BLE_ADV_EXCEPTION", e.localizedMessage, e)
         }
@@ -115,6 +151,10 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
     @SuppressLint("MissingPermission")
     @ReactMethod
     fun startScanning(serviceUuidStr: String, promise: Promise? = null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasPermission(Manifest.permission.BLUETOOTH_SCAN)) {
+            promise?.reject("ERR_BLE_PERMISSION", "BLUETOOTH_SCAN permission not granted")
+            return
+        }
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             promise?.reject("ERR_BLE_DISABLED", "Bluetooth is disabled or unavailable")
@@ -141,16 +181,28 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
 
+            val canReadName = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+
             scanCallback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult?) {
                     result ?: return
                     val scanRecord = result.scanRecord ?: return
                     val serviceData = scanRecord.getServiceData(parcelUuid)
                     val payload = if (serviceData != null) String(serviceData, Charsets.UTF_8) else ""
+                    val deviceName = if (canReadName) {
+                        try {
+                            result.device.name
+                        } catch (_: SecurityException) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
 
                     val params = Arguments.createMap().apply {
                         putString("deviceId", payload.ifEmpty { result.device.address })
-                        putString("displayName", result.device.name ?: "Nearby BLE Device")
+                        putString("displayName", deviceName ?: "Nearby BLE Device")
                         putString("address", result.device.address)
                         putInt("rssi", result.rssi)
                         putString("platform", "ble")
@@ -160,12 +212,17 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 }
 
                 override fun onScanFailed(errorCode: Int) {
-                    // Scanning failed
+                    scanCallback = null
+                    sendEvent("BleScanFailed", Arguments.createMap().apply {
+                        putInt("errorCode", errorCode)
+                    })
                 }
             }
 
             scanner?.startScan(listOf(filter), settings, scanCallback)
             promise?.resolve(true)
+        } catch (e: SecurityException) {
+            promise?.reject("ERR_BLE_PERMISSION", e.localizedMessage, e)
         } catch (e: Exception) {
             promise?.reject("ERR_BLE_SCAN_EXCEPTION", e.localizedMessage, e)
         }

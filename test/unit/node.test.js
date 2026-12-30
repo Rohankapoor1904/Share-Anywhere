@@ -1,3 +1,4 @@
+const http = require('http');
 const { LocalShareNode } = require('../../src/engine/LocalShareNode');
 const { EngineEventType } = require('../../src/engine/EngineEvents');
 const protocol = require('../../src/utils/protocol');
@@ -123,6 +124,40 @@ describe('LocalShareNode Facade Unit Tests (§8, §10, §12.1)', () => {
     });
     expect(node.getPeers().length).toBe(1);
     expect(node.getPeers()[0].address).toBe('192.168.1.44');
+  });
+
+  test('pushClipboard sends authenticated POST to connectedPeer and records history', async () => {
+    let received = null;
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        received = { url: req.url, headers: req.headers, body: JSON.parse(body) };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"success":true}');
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    try {
+      node.connectedPeer = { deviceId: 'pc-clip', address: '127.0.0.1', port, accessToken: 'tok-clip-1' };
+      const ok = await node.pushClipboard('Hello LocalShare');
+      expect(ok).toBe(true);
+      expect(received.url).toBe('/v1/clipboard');
+      expect(received.headers['x-localshare-token']).toBe('tok-clip-1');
+      expect(received.body.text).toBe('Hello LocalShare');
+      expect(node.clipboardHistory[0].text).toBe('Hello LocalShare');
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test('updateSettings updates pairing settings and emits PAIRING_SETTINGS_UPDATED', () => {
+    let latest = null;
+    node.events.on('PAIRING_SETTINGS_UPDATED', (cfg) => { latest = cfg; });
+    node.updateSettings({ autoAcceptAll: true });
+    expect(latest).toEqual(expect.objectContaining({ autoAcceptAll: true }));
+    expect(node.pairing.settings.autoAcceptAll).toBe(true);
   });
 });
 

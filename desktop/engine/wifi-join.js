@@ -227,7 +227,7 @@ class WifiJoiner {
 
     const listing = await this._netsh(['wlan', 'show', 'interfaces'], 'Reading Wi-Fi adapters');
     const adapters = parseInterfaces(listing);
-    const adapter = adapters[0] || null;
+    const adapter = adapters.find((a) => a.state === 'connected') || adapters[0] || null;
     const iface = adapter ? adapter.name : '';
     if (/There is no wireless interface/i.test(listing)) {
       throw new WifiJoinError('This PC has no Wi-Fi adapter', 'ERR_WIFI_NO_ADAPTER');
@@ -253,6 +253,9 @@ class WifiJoiner {
     onStep('waiting');
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (typeof options.isCancelled === 'function' && options.isCancelled()) {
+        throw new WifiJoinError('Hotspot connection cancelled', 'ERR_WIFI_CANCELLED');
+      }
       if (await this.probe(creds.ip, creds.port)) {
         return { iface, previousProfile, profileName: name };
       }
@@ -276,13 +279,17 @@ class WifiJoiner {
   async restore() {
     const joined = this.joined;
     if (!joined) return { restored: false };
-    this.joined = null;
     const ifaceArg = joined.iface ? [`interface=${quoteArg(joined.iface)}`] : [];
     const errors = [];
+    let deleteFailed = false;
     try {
       await this._netsh(['wlan', 'delete', 'profile', `name=${quoteArg(joined.profileName)}`, ...ifaceArg], 'Removing the hotspot profile');
     } catch (err) {
+      deleteFailed = true;
       errors.push(err.message);
+    }
+    if (!deleteFailed) {
+      this.joined = null;
     }
     if (joined.previousProfile) {
       try {

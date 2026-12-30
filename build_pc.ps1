@@ -71,40 +71,35 @@ if (-not (Test-Path $setupPath)) {
 $setupSize = (Get-Item $setupPath).Length / 1MB
 Write-Host " - Windows Installer:     $setupPath ($([Math]::Round($setupSize, 2)) MB)" -ForegroundColor Green
 
-# 5. Live Health Check
+# 5. Live Health Check (in-process so the control token is never logged to stdout/disk)
 Write-Host "`n[5/5] Performing Live Desktop Engine Smoke Test..." -ForegroundColor Yellow
-$smokeOut = [System.IO.Path]::GetTempFileName()
-$smokeErr = [System.IO.Path]::GetTempFileName()
-$process = Start-Process node -ArgumentList "desktop\engine\desktop-node.js" -PassThru -NoNewWindow -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr
-try {
-    $token = $null
-    $smokePort = "53319"
-    for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 300
-        if (Test-Path $smokeOut) {
-            $outText = Get-Content -Path $smokeOut -Raw -ErrorAction SilentlyContinue
-            if ($outText -match 'http://127\.0\.0\.1:(\d+)/\?token=([0-9a-f]+)') {
-                $smokePort = $Matches[1]
-                $token = $Matches[2]
-                break
-            }
-        }
-    }
-    if (-not $token) {
-        throw "Desktop engine did not emit a control token within timeout."
-    }
-    $headers = @{ "x-localshare-control-token" = $token }
-    $selfInfo = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/self" -Headers $headers -Method Get -TimeoutSec 5
-    Write-Host " - Self Device: $($selfInfo.displayName) ($($selfInfo.address):$($selfInfo.port))" -ForegroundColor Green
-    Write-Host " - Storage:     $($selfInfo.storageDir)" -ForegroundColor Green
-    Write-Host " - Platform:    $($selfInfo.platform)" -ForegroundColor Green
-
-    $peers = Invoke-RestMethod -Uri "http://127.0.0.1:$smokePort/api/peers" -Headers $headers -Method Get -TimeoutSec 5
-    Write-Host " - Peer Service: Online (Active Peers: $($peers.Count))" -ForegroundColor Green
-} finally {
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
-}
+$smokeScript = @"
+const http = require('http');
+const { DesktopEngine } = require('./desktop/engine/desktop-node');
+(async () => {
+  const engine = new DesktopEngine({ port: 0, localsendPort: 0, controlPort: 0 });
+  await engine.start();
+  const get = (p) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: engine.controlPort, path: p, headers: { 'x-localshare-control-token': engine.controlToken } }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => res.statusCode === 200 ? resolve(JSON.parse(body)) : reject(new Error('HTTP ' + res.statusCode)));
+    }).on('error', reject);
+  });
+  try {
+    const selfInfo = await get('/api/self');
+    const peers = await get('/api/peers');
+    console.log(' - Self Device: ' + selfInfo.displayName + ' (' + selfInfo.address + ':' + selfInfo.port + ')');
+    console.log(' - Storage:     ' + selfInfo.storageDir);
+    console.log(' - Platform:    ' + selfInfo.platform);
+    console.log(' - Peer Service: Online (Active Peers: ' + peers.length + ')');
+  } finally {
+    await engine.stop();
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"@
+node -e $smokeScript
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "`n==========================================" -ForegroundColor Green
 Write-Host " PURE DESKTOP APPLICATION READY & VERIFIED!" -ForegroundColor Green

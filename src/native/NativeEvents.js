@@ -36,6 +36,7 @@ class NativeEventsManager {
     onPeerLost,
     onBlePeerFound,
     onIncomingSession,
+    onIncomingSessionTimeout,
     onReceiveProgress,
     onFileReceived,
     onSendProgress,
@@ -69,6 +70,9 @@ class NativeEventsManager {
     }
     if (serverEmitter && onIncomingSession) {
       this.subscriptions.push(serverEmitter.addListener('IncomingSession', onIncomingSession));
+    }
+    if (serverEmitter && onIncomingSessionTimeout) {
+      this.subscriptions.push(serverEmitter.addListener('IncomingSessionTimeout', onIncomingSessionTimeout));
     }
     if (serverEmitter && onReceiveProgress) {
       this.subscriptions.push(serverEmitter.addListener('ReceiveProgress', onReceiveProgress));

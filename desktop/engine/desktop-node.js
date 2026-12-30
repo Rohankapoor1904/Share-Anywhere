@@ -1,5 +1,6 @@
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -17,16 +18,38 @@ function getSystemClipboard() {
   try {
     if (process.platform === 'win32') {
       return execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-Clipboard'], {
-        encoding: 'utf8'
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true
       }).replace(/\r\n$/, '');
     }
     if (process.platform === 'darwin') {
-      return execFileSync('pbpaste', { encoding: 'utf8' });
+      return execFileSync('pbpaste', { encoding: 'utf8', timeout: 3000 });
     }
-    return execFileSync('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8' });
+    return execFileSync('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8', timeout: 3000 });
   } catch (err) {
     return '';
   }
+}
+
+function getSystemClipboardAsync() {
+  return new Promise((resolve) => {
+    const cb = (err, stdout) => {
+      if (err || typeof stdout !== 'string') return resolve('');
+      resolve(stdout.replace(/\r\n$/, ''));
+    };
+    if (process.platform === 'win32') {
+      execFile('powershell.exe', ['-NoProfile', '-Command', 'Get-Clipboard'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true
+      }, cb);
+    } else if (process.platform === 'darwin') {
+      execFile('pbpaste', { encoding: 'utf8', timeout: 3000 }, cb);
+    } else {
+      execFile('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8', timeout: 3000 }, cb);
+    }
+  });
 }
 
 /**
@@ -155,10 +178,16 @@ function getPrimaryLocalIp() {
 class DesktopEngine {
   constructor(options = {}) {
     this.clipboardAdapter = options.clipboardAdapter || null;
-    this.httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 16 });
+    // Separate agents prevent gallery thumbnails / long streams from starving keep-alive pings.
+    this.controlAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 8 });
+    this.mediaAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 6 });
+    this.transferAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 10000, maxSockets: 8 });
+    this.httpAgent = this.controlAgent;
     this.connectedPeer = null;
     this.liveClipboardEnabled = true;
     this.lastClipboardHash = null;
+    this.lastPolledClipboardText = null;
+    this.isPollingClipboard = false;
     this.clipboardPollInterval = null;
     this.clipboardHistory = [];
     // Saved state: this PC's identity, last peer, settings and remembered pairings.
@@ -171,6 +200,7 @@ class DesktopEngine {
     this.autoAcceptPaired = this.state.autoAcceptPaired !== false;
     this.userDisconnected = false;
     this.keepAliveInterval = null;
+    this.missedPings = 0;
     this.onSettingsChanged = null;
     this.onLiveStateChanged = null;
     this.lastConnectedPeer = this.state.lastConnectedPeer || null;
@@ -226,6 +256,13 @@ class DesktopEngine {
     this.requestSeq = 0;
     /** @type {Map<string, string>} Tokens this PC handed to peers it connected to. */
     this.issuedPeerTokens = new Map();
+    /** @type {Map<string, string>} Access tokens peers handed to this PC. */
+    this.peerAccessTokens = new Map();
+    if (this.state && this.state.peerAccessTokens && typeof this.state.peerAccessTokens === 'object') {
+      for (const [k, v] of Object.entries(this.state.peerAccessTokens)) {
+        if (typeof v === 'string' && v) this.peerAccessTokens.set(k, v);
+      }
+    }
 
     /**
      * Optional hook invoked whenever a peer asks to send files. The Electron main
@@ -257,6 +294,71 @@ class DesktopEngine {
 
   getClipboardText() {
     return this.clipboardAdapter ? this.clipboardAdapter.readText() : getSystemClipboard();
+  }
+
+  async getClipboardTextAsync() {
+    if (this.clipboardAdapter) return this.clipboardAdapter.readText();
+    return getSystemClipboardAsync();
+  }
+
+  peerTokenKeys(peerOrIp, port = 53318) {
+    const keys = [];
+    if (peerOrIp && typeof peerOrIp === 'object') {
+      if (peerOrIp.deviceId) keys.push(`id:${peerOrIp.deviceId}`);
+      if (peerOrIp.address) {
+        keys.push(`addr:${normalizeIp(peerOrIp.address)}:${peerOrIp.port || 53318}`);
+      }
+    } else if (typeof peerOrIp === 'string' && peerOrIp) {
+      const ip = normalizeIp(peerOrIp);
+      const parsedPort = parseInt(String(port), 10) || 53318;
+      const matched = this.peers && Array.from(this.peers.values()).find(
+        (p) => normalizeIp(p.address) === ip && (p.port || 53318) === parsedPort
+      );
+      if (matched && matched.deviceId) keys.push(`id:${matched.deviceId}`);
+      keys.push(`addr:${ip}:${parsedPort}`);
+    }
+    return keys;
+  }
+
+  rememberPeerAccessToken(peer, token) {
+    if (!peer) return;
+    const keys = this.peerTokenKeys(peer);
+    if (keys.length === 0) return;
+    for (const k of keys) {
+      if (token) this.peerAccessTokens.set(k, token);
+      else this.peerAccessTokens.delete(k);
+    }
+    this.state.peerAccessTokens = Object.fromEntries(this.peerAccessTokens);
+    this.saveState();
+  }
+
+  getPeerAccessToken(peerOrIp, port = 53318) {
+    if (peerOrIp && typeof peerOrIp === 'object' && peerOrIp.accessToken) {
+      return peerOrIp.accessToken;
+    }
+    for (const k of this.peerTokenKeys(peerOrIp, port)) {
+      const tok = this.peerAccessTokens.get(k);
+      if (tok) return tok;
+    }
+    return '';
+  }
+
+  getPeerAuthHeaders(peerOrIp, port = 53318) {
+    const token = this.getPeerAccessToken(peerOrIp, port);
+    return token ? { 'x-localshare-token': token } : {};
+  }
+
+  recordTransfer(entry) {
+    const idx = entry && entry.id ? this.transfers.findIndex((t) => t.id === entry.id) : -1;
+    if (idx >= 0) {
+      this.transfers[idx] = { ...this.transfers[idx], ...entry };
+      return this.transfers[idx];
+    }
+    this.transfers.unshift(entry);
+    if (this.transfers.length > 100) {
+      this.transfers.length = 100;
+    }
+    return entry;
   }
 
   setClipboardText(text) {
@@ -299,7 +401,7 @@ class DesktopEngine {
   saveState() {
     try {
       const tmp = `${this.stateFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2));
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
       fs.renameSync(tmp, this.stateFile);
     } catch (err) {
       console.warn('Failed to save LocalShare state:', err.message);
@@ -419,7 +521,7 @@ class DesktopEngine {
               direction: 'receive',
               startTime: Date.now()
             };
-            this.transfers.unshift(entry);
+            this.recordTransfer(entry);
           } else {
             entry.bytesTransferred = progress.transferredBytes;
             entry.totalBytes = progress.totalBytes || entry.totalBytes;
@@ -432,9 +534,12 @@ class DesktopEngine {
         onFileReceived: (file) => {
           let entry = this.transfers.find((t) => t.id === file.sessionId);
           if (entry) {
-            entry.status = 'completed';
-            entry.progress = 100;
-            entry.bytesTransferred = entry.totalBytes;
+            const sessionDone = file.remainingFiles === undefined || file.remainingFiles <= 0;
+            if (sessionDone) {
+              entry.status = 'completed';
+              entry.progress = 100;
+              entry.bytesTransferred = entry.totalBytes;
+            }
             entry.savedPath = file.savedPath;
             this.broadcastEvent('transfer_update', entry);
           }
@@ -455,9 +560,14 @@ class DesktopEngine {
             history: this.clipboardHistory
           });
         },
-        onLiveConnected: (peer) => {
+        onLiveConnected: (peer, meta) => {
           this.userDisconnected = false;
           const merged = this.upsertPeerRecord(peer) || peer;
+          const callbackToken = (meta && typeof meta.accessToken === 'string' && meta.accessToken) ||
+            (peer && typeof peer.accessToken === 'string' ? peer.accessToken : '');
+          if (callbackToken) {
+            this.rememberPeerAccessToken(merged, callbackToken);
+          }
           this.connectedPeer = merged;
           if (this.transferGateway) {
             this.transferGateway.connectedPeer = merged;
@@ -473,6 +583,7 @@ class DesktopEngine {
         onLiveDisconnected: () => {
           const wasHotspot = this.offlineSession.isHotspotPeer(this.connectedPeer);
           this.connectedPeer = null;
+          if (this.transferGateway) this.transferGateway.connectedPeer = null;
           this.broadcastEvent('live_disconnected', {});
           if (this.onLiveStateChanged) this.onLiveStateChanged(null);
           if (wasHotspot) {
@@ -525,12 +636,14 @@ class DesktopEngine {
     // 3. Start Desktop HTTP & Control Server (Port 53319 / fallback 53320)
     await this.startControlServer();
 
-    // 4. Start background clipboard polling loop (every 500ms)
-    this.clipboardPollInterval = setInterval(() => {
-      if (!this.connectedPeer || !this.liveClipboardEnabled) return;
+    // 4. Start background clipboard polling loop (non-blocking)
+    this.clipboardPollInterval = setInterval(async () => {
+      if (!this.connectedPeer || !this.liveClipboardEnabled || this.isPollingClipboard) return;
+      this.isPollingClipboard = true;
       try {
-        const text = this.getClipboardText();
-        if (!text) return;
+        const text = await this.getClipboardTextAsync();
+        if (!text || text === this.lastPolledClipboardText) return;
+        this.lastPolledClipboardText = text;
         const hash = crypto.createHash('sha256').update(text).digest('hex');
         if (hash !== this.lastClipboardHash) {
           this.lastClipboardHash = hash;
@@ -549,37 +662,69 @@ class DesktopEngine {
         }
       } catch (err) {
         logIgnored('clipboard poll', err);
+      } finally {
+        this.isPollingClipboard = false;
       }
-    }, 500);
+    }, 750);
 
     // Scan immediately
     this.scanSubnet();
 
-    // Start periodic discovery sweep every 12 seconds
+    // Start periodic discovery sweep every 15 seconds while unconnected
     this.discoveryInterval = setInterval(() => {
-      this.scanSubnet();
-    }, 12000);
+      if (!this.connectedPeer) {
+        this.scanSubnet();
+      }
+      this.pruneStalePeers();
+    }, 15000);
 
     // 5. Keep-alive heartbeat & seamless auto-reconnect until explicit disconnect
-    this.keepAliveInterval = setInterval(() => {
-      if (!this.keepAlive || this.userDisconnected) return;
-      if (this.connectedPeer && this.connectedPeer.address) {
-        this.httpGetFast(
-          `http://${this.connectedPeer.address}:${this.connectedPeer.port || 53318}/v1/live/ping`,
-          3000
-        ).catch((err) => logIgnored('keep-alive ping', err));
-        return;
-      }
-      if (!this.connectedPeer && this.autoReconnect && this.lastConnectedPeer) {
-        for (const peer of this.peers.values()) {
-          const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === peer.deviceId) ||
-                        (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === peer.fingerprint) ||
-                        (this.lastConnectedPeer.address && this.lastConnectedPeer.address === peer.address);
-          if (match) {
-            this.connectToLivePeer(peer).catch((err) => logIgnored('keep-alive reconnect', err));
-            break;
+    this._keepAliveInFlight = false;
+    this.keepAliveInterval = setInterval(async () => {
+      if (!this.keepAlive || this.userDisconnected || this._keepAliveInFlight) return;
+      this._keepAliveInFlight = true;
+      try {
+        if (this.connectedPeer && this.connectedPeer.address) {
+          const peer = this.connectedPeer;
+          const pong = await this.httpGetFast(
+            `http://${peer.address}:${peer.port || 53318}/v1/live/ping`,
+            3000,
+            this.getPeerAuthHeaders(peer)
+          );
+          if (pong && (pong.pong || pong.status === 'ok')) {
+            this.missedPings = 0;
+          } else {
+            const hasActiveTransfer = this.transfers.some(
+              (t) => t && (t.status === 'transferring' || t.status === 'connecting')
+            );
+            if (hasActiveTransfer) return;
+            this.missedPings += 1;
+            if (this.missedPings >= 3 && this.connectedPeer === peer) {
+              this.missedPings = 0;
+              const wasHotspot = this.offlineSession.isHotspotPeer(peer);
+              this.connectedPeer = null;
+              if (this.transferGateway) this.transferGateway.connectedPeer = null;
+              this.broadcastEvent('live_disconnected', { reason: 'timeout' });
+              if (this.onLiveStateChanged) this.onLiveStateChanged(null);
+              if (wasHotspot) {
+                this.offlineSession.end().catch((err) => logIgnored('restore Wi-Fi after ping timeout', err));
+              }
+            }
+          }
+          return;
+        }
+        if (!this.connectedPeer && this.autoReconnect && this.lastConnectedPeer) {
+          for (const peer of this.peers.values()) {
+            const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === peer.deviceId) ||
+                          (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === peer.fingerprint);
+            if (match) {
+              await this.connectToLivePeer(peer).catch((err) => logIgnored('keep-alive reconnect', err));
+              break;
+            }
           }
         }
+      } finally {
+        this._keepAliveInFlight = false;
       }
     }, 10000);
 
@@ -588,7 +733,7 @@ class DesktopEngine {
     // eslint-disable-next-line no-console
     console.info(` LocalShare PC Desktop Engine is Active`);
     // eslint-disable-next-line no-console
-    console.info(` Web UI:        ${this.getControlUrl()}`);
+    console.info(` Web UI:        http://127.0.0.1:${this.controlPort}/`);
     // eslint-disable-next-line no-console
     console.info(` LAN IP:        ${this.localIp}`);
     // eslint-disable-next-line no-console
@@ -957,6 +1102,8 @@ class DesktopEngine {
 
   async connectToLivePeer(peer) {
     if (!peer || !peer.address) return null;
+    this.localIp = getPrimaryLocalIp();
+    if (this.selfDevice) this.selfDevice.address = this.localIp;
     try {
       const connectRes = await this.remotePostJson(peer.address, peer.port || 53318, '/v1/live/connect', {
         deviceId: this.selfDevice.deviceId,
@@ -968,8 +1115,16 @@ class DesktopEngine {
         platform: 'desktop',
         accessToken: this.peerAccessToken(peer),
         clipboardSync: true
-      });
+      }, this.getPeerAuthHeaders(peer), 40000);
+      if (connectRes.statusCode === 401 || connectRes.statusCode === 403) {
+        this.rememberPeerAccessToken(peer, '');
+      }
       if (connectRes.statusCode === 200) {
+        if (connectRes.body && typeof connectRes.body.accessToken === 'string' && connectRes.body.accessToken) {
+          this.rememberPeerAccessToken(peer, connectRes.body.accessToken);
+        }
+        this.userDisconnected = false;
+        this.missedPings = 0;
         this.connectedPeer = peer;
         if (this.transferGateway) {
           this.transferGateway.connectedPeer = peer;
@@ -982,6 +1137,7 @@ class DesktopEngine {
         }
         this.saveLastConnectedPeer(peer);
         this.broadcastEvent('live_connected', { peer: this.connectedPeer });
+        if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
         return { connected: true, peer: this.connectedPeer };
       }
     } catch (err) {
@@ -990,28 +1146,57 @@ class DesktopEngine {
     return null;
   }
 
-  httpGetFast(targetUrl, timeoutMs = 800) {
+  isSafeProxyTarget(ip, port) {
+    const p = Number(port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+    if (p === this.controlPort) return false;
+    if (net.isIP(ip) === 0) return false;
+    // Allow explicitly connected or discovered peers (including loopback in tests).
+    if (this.connectedPeer && this.connectedPeer.address === ip) return true;
+    for (const peer of this.peers.values()) {
+      if (peer.address === ip) return true;
+    }
+    // Block cloud metadata endpoint.
+    if (ip === '169.254.169.254') return false;
+    return true;
+  }
+
+  httpGetFast(targetUrl, timeoutMs = 800, headers = {}) {
     return new Promise((resolve) => {
       const u = new URL(targetUrl);
       const req = http.get({
         hostname: u.hostname,
         port: u.port,
         path: `${u.pathname}${u.search}`,
+        agent: this.controlAgent,
+        headers,
         timeout: timeoutMs
       }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
         let body = '';
-        res.on('data', (d) => { body += d; });
+        let received = 0;
+        const maxBytes = 4 * 1024 * 1024;
+        res.on('data', (d) => {
+          received += d.length;
+          if (received > maxBytes) {
+            req.destroy();
+            resolve(null);
+            return;
+          }
+          body += d;
+        });
         res.on('end', () => {
-          if (res.statusCode === 200) {
-            try {
-              resolve(JSON.parse(body));
-            } catch (_e) {
-              resolve(null);
-            }
-          } else {
+          try {
+            resolve(JSON.parse(body));
+          } catch (_e) {
             resolve(null);
           }
         });
+        res.on('error', () => resolve(null));
       });
       req.on('timeout', () => {
         req.destroy();
@@ -1027,47 +1212,49 @@ class DesktopEngine {
     // Never probe our own machine; avoids surfacing this PC's own gateways as peers
     if (this.localIps.has(ip)) return;
 
-    // 1. Probe LocalShare (Port 53318)
-    try {
-      const lsInfo = await this.httpGetFast(`http://${ip}:53318/v1/info`, 800);
-      if (lsInfo && (lsInfo.deviceId || lsInfo.fingerprint) && !this.isSelfPeer(ip, lsInfo.port || 53318, lsInfo.fingerprint)) {
-        this.handlePeerFound({
-          deviceId: lsInfo.deviceId || `ls-${ip}`,
-          displayName: lsInfo.displayName || `Device (${ip})`,
-          ip,
-          port: lsInfo.port || 53318,
-          deviceType: lsInfo.platform || 'mobile',
-          fingerprint: lsInfo.fingerprint || '',
-          alias: lsInfo.displayName
-        });
-        return;
+    const probeLocalShare = async () => {
+      for (const candidatePort of [53318, 53328]) {
+        try {
+          const lsInfo = await this.httpGetFast(`http://${ip}:${candidatePort}/v1/info`, 350);
+          if (lsInfo && (lsInfo.deviceId || lsInfo.fingerprint) && !this.isSelfPeer(ip, lsInfo.port || candidatePort, lsInfo.fingerprint)) {
+            this.handlePeerFound({
+              deviceId: lsInfo.deviceId || `ls-${ip}`,
+              displayName: lsInfo.displayName || `Device (${ip})`,
+              ip,
+              port: lsInfo.port || candidatePort,
+              deviceType: lsInfo.platform || 'mobile',
+              fingerprint: lsInfo.fingerprint || '',
+              alias: lsInfo.displayName
+            });
+            break;
+          }
+        } catch (err) {
+          logIgnored(`probe ${ip}:${candidatePort}`, err);
+        }
       }
-    } catch (err) {
-      // Offline / unreachable host
-      logIgnored(`probe ${ip}`, err);
-    }
+    };
 
-    // 2. Probe LocalSend (Port 53317)
-    try {
-      const sendInfo = await this.httpGetFast(`http://${ip}:53317/api/localsend/v2/info`, 800);
-      if (sendInfo && sendInfo.alias && !this.isSelfPeer(ip, sendInfo.port || 53317, sendInfo.fingerprint)) {
-        this.handlePeerFound({
-          deviceId: sendInfo.fingerprint || `localsend-${ip}`,
-          displayName: sendInfo.alias,
-          ip,
-          port: sendInfo.port || 53317,
-          deviceType: sendInfo.deviceType || 'mobile',
-          fingerprint: sendInfo.fingerprint || '',
-          alias: sendInfo.alias
-        });
-
-        // Register our presence with the peer
-        this.registerWithPeer(ip, sendInfo.port || 53317).catch((err) => logIgnored(`register with ${ip}`, err));
+    const probeLocalSend = async () => {
+      try {
+        const sendInfo = await this.httpGetFast(`http://${ip}:53317/api/localsend/v2/info`, 350);
+        if (sendInfo && sendInfo.alias && !this.isSelfPeer(ip, sendInfo.port || 53317, sendInfo.fingerprint)) {
+          this.handlePeerFound({
+            deviceId: sendInfo.fingerprint || `localsend-${ip}`,
+            displayName: sendInfo.alias,
+            ip,
+            port: sendInfo.port || 53317,
+            deviceType: sendInfo.deviceType || 'mobile',
+            fingerprint: sendInfo.fingerprint || '',
+            alias: sendInfo.alias
+          });
+          this.registerWithPeer(ip, sendInfo.port || 53317).catch((err) => logIgnored(`register with ${ip}`, err));
+        }
+      } catch (err) {
+        logIgnored(`probe ${ip}`, err);
       }
-    } catch (err) {
-      // Offline / unreachable host
-      logIgnored(`probe ${ip}`, err);
-    }
+    };
+
+    await Promise.all([probeLocalShare(), probeLocalSend()]);
   }
 
   async registerWithPeer(ip, port) {
@@ -1096,11 +1283,31 @@ class DesktopEngine {
     }
   }
 
+  pruneStalePeers() {
+    const cutoff = Date.now() - (protocol.kPeerStaleMs || 45000);
+    let removed = false;
+    for (const [key, peer] of this.peers.entries()) {
+      if (this.connectedPeer && (this.connectedPeer.deviceId === peer.deviceId || this.connectedPeer.address === peer.address)) {
+        continue;
+      }
+      if ((peer.lastSeen || 0) < cutoff) {
+        this.peers.delete(key);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.broadcastEvent('peer_lost', {});
+    }
+  }
+
   async probeSubnet() {
     const interfaces = os.networkInterfaces();
     const prefixes = new Set();
 
     for (const name of Object.keys(interfaces)) {
+      if (/vethernet|wsl|hyper-v|virtual|vmware|vbox|docker|tunnel|loopback|zerotier|tailscale|hamachi|wireguard|^wg\d|openvpn|\btun\d|\btap\d|warp|mullvad|proton|nord|^veth|^br-/i.test(name)) {
+        continue;
+      }
       for (const iface of interfaces[name]) {
         if (iface.family === 'IPv4' && !iface.internal) {
           const parts = iface.address.split('.');
@@ -1117,17 +1324,22 @@ class DesktopEngine {
 
     this.localIps = getAllLocalIps();
 
+    // Probe the last-connected device immediately before sweeping the subnet.
+    if (this.lastConnectedPeer && this.lastConnectedPeer.address && !this.localIps.has(this.lastConnectedPeer.address)) {
+      await this.probeSingleIp(this.lastConnectedPeer.address);
+    }
+
     for (const prefix of prefixes) {
       const ips = [];
       for (let i = 1; i <= 254; i++) {
         const ip = `${prefix}${i}`;
-        if (!this.localIps.has(ip)) {
+        if (!this.localIps.has(ip) && (!this.lastConnectedPeer || ip !== this.lastConnectedPeer.address)) {
           ips.push(ip);
         }
       }
 
-      // Concurrently probe in batches of 32
-      const batchSize = 32;
+      // Concurrently probe in batches of 48 for fast discovery (~1.9s full sweep).
+      const batchSize = 48;
       for (let i = 0; i < ips.length; i += batchSize) {
         const batch = ips.slice(i, i + batchSize);
         await Promise.all(batch.map((ip) => this.probeSingleIp(ip)));
@@ -1138,6 +1350,12 @@ class DesktopEngine {
   async scanSubnet() {
     if (this.isScanning) return;
     this.isScanning = true;
+    const nextLocalIp = getPrimaryLocalIp();
+    if (nextLocalIp && nextLocalIp !== this.localIp) {
+      this.localIp = nextLocalIp;
+      if (this.selfDevice) this.selfDevice.address = nextLocalIp;
+      this.broadcastEvent('self_updated', { address: nextLocalIp });
+    }
     this.broadcastEvent('scan_state', { scanning: true });
 
     if (this.localsendGateway && typeof this.localsendGateway.broadcastAnnouncement === 'function') {
@@ -1293,6 +1511,11 @@ class DesktopEngine {
 
       // API Endpoints
       if (pathname === '/api/self' && method === 'GET') {
+        const currentIp = getPrimaryLocalIp();
+        if (currentIp) {
+          this.localIp = currentIp;
+          if (this.selfDevice) this.selfDevice.address = currentIp;
+        }
         const qrPayload = JSON.stringify({
           address: this.localIp,
           port: this.selfDevice.port,
@@ -1500,7 +1723,7 @@ class DesktopEngine {
       }
 
       if (pathname === '/api/received' && method === 'GET') {
-        const files = this.listReceivedFiles();
+        const files = await this.listReceivedFilesAsync();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(files));
         return;
@@ -1511,6 +1734,11 @@ class DesktopEngine {
         const ip = url.searchParams.get('ip');
         const port = url.searchParams.get('port') || '53318';
         const remotePath = url.searchParams.get('path') || '';
+        if (!ip || !this.isSafeProxyTarget(ip, port)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid or missing proxy target' }));
+          return;
+        }
         const result = await this.remoteListDir(ip, port, remotePath);
         res.writeHead(result.statusCode, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result.body));
@@ -1519,9 +1747,9 @@ class DesktopEngine {
 
       if (pathname === '/api/remote-fs/copy' && method === 'POST') {
         const body = await this.readJson(req);
-        if (!body || !body.ip || !body.sourcePath) {
+        if (!body || !body.ip || !body.sourcePath || !this.isSafeProxyTarget(body.ip, body.port || 53318)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing ip or sourcePath' }));
+          res.end(JSON.stringify({ error: 'Invalid ip or missing sourcePath' }));
           return;
         }
         const result = await this.remotePostJson(body.ip, body.port, '/v1/fs/copy', {
@@ -1535,9 +1763,9 @@ class DesktopEngine {
 
       if (pathname === '/api/remote-fs/delete' && method === 'POST') {
         const body = await this.readJson(req);
-        if (!body || !body.ip || !body.path) {
+        if (!body || !body.ip || !body.path || !this.isSafeProxyTarget(body.ip, body.port || 53318)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing ip or path' }));
+          res.end(JSON.stringify({ error: 'Invalid ip or missing path' }));
           return;
         }
         const result = await this.remotePostJson(body.ip, body.port, '/v1/fs/delete', { path: body.path });
@@ -1548,9 +1776,9 @@ class DesktopEngine {
 
       if (pathname === '/api/remote-fs/pull' && method === 'POST') {
         const body = await this.readJson(req);
-        if (!body || !body.ip || !body.path) {
+        if (!body || !body.ip || !body.path || !this.isSafeProxyTarget(body.ip, body.port || 53318)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing ip or path' }));
+          res.end(JSON.stringify({ error: 'Invalid ip or missing path' }));
           return;
         }
         try {
@@ -1570,29 +1798,29 @@ class DesktopEngine {
         const type = url.searchParams.get('type') || 'photos';
         const limit = url.searchParams.get('limit') || '200';
         const offset = url.searchParams.get('offset') || '0';
-        if (!ip) {
+        if (!ip || !this.isSafeProxyTarget(ip, port)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
+          res.end(JSON.stringify({ error: 'No peer connected or invalid target' }));
           return;
         }
         const qs = `type=${encodeURIComponent(type)}&limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`;
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/categories?${qs}`, 10000);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(fast || { type, total: 0, entries: [] }));
+        const result = await this.remoteGetJson(ip, port, `/v1/fs/categories?${qs}`, 30000);
+        res.writeHead(result.statusCode || 502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.body || { type, total: 0, entries: [] }));
         return;
       }
 
       if (pathname === '/api/remote-category-counts' && method === 'GET') {
         const ip = url.searchParams.get('ip') || (this.connectedPeer ? this.connectedPeer.address : null);
         const port = parseInt(url.searchParams.get('port'), 10) || (this.connectedPeer ? this.connectedPeer.port : 53318);
-        if (!ip) {
+        if (!ip || !this.isSafeProxyTarget(ip, port)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
+          res.end(JSON.stringify({ error: 'No peer connected or invalid target' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/category-counts`, 10000);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(fast || {
+        const result = await this.remoteGetJson(ip, port, '/v1/fs/category-counts', 30000);
+        res.writeHead(result.statusCode || 502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.body || {
           images: 0,
           videos: 0,
           audio: 0,
@@ -1610,14 +1838,14 @@ class DesktopEngine {
         const ip = url.searchParams.get('ip') || (this.connectedPeer ? this.connectedPeer.address : null);
         const port = parseInt(url.searchParams.get('port'), 10) || (this.connectedPeer ? this.connectedPeer.port : 53318);
         const q = url.searchParams.get('q') || '';
-        if (!ip) {
+        if (!ip || !this.isSafeProxyTarget(ip, port)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
+          res.end(JSON.stringify({ error: 'No peer connected or invalid target' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/fs/search?q=${encodeURIComponent(q)}`, 10000);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(fast || { query: q, count: 0, entries: [] }));
+        const result = await this.remoteGetJson(ip, port, `/v1/fs/search?q=${encodeURIComponent(q)}`, 30000);
+        res.writeHead(result.statusCode || 502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.body || { query: q, count: 0, entries: [] }));
         return;
       }
 
@@ -1629,7 +1857,7 @@ class DesktopEngine {
           res.end(JSON.stringify({ error: 'No peer connected or ip supplied' }));
           return;
         }
-        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/telemetry`, 2500);
+        const fast = await this.httpGetFast(`http://${ip}:${port}/v1/telemetry`, 2500, this.getPeerAuthHeaders(ip, port));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(fast || { error: 'Telemetry unavailable' }));
         return;
@@ -1639,9 +1867,9 @@ class DesktopEngine {
         const ip = url.searchParams.get('ip') || (this.connectedPeer ? this.connectedPeer.address : null);
         const port = parseInt(url.searchParams.get('port'), 10) || (this.connectedPeer ? this.connectedPeer.port : 53318);
         const remotePath = url.searchParams.get('path');
-        if (!ip || !remotePath) {
+        if (!ip || !remotePath || !this.isSafeProxyTarget(ip, port)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing ip or path' }));
+          res.end(JSON.stringify({ error: 'Invalid or missing proxy target' }));
           return;
         }
         const proxyReq = http.request({
@@ -1649,11 +1877,68 @@ class DesktopEngine {
           port,
           path: `/v1/fs/thumbnail?path=${encodeURIComponent(remotePath)}`,
           method: 'GET',
-          agent: this.httpAgent
+          headers: this.getPeerAuthHeaders(ip, port),
+          agent: this.mediaAgent,
+          timeout: 15000
         }, (proxyRes) => {
-          res.writeHead(proxyRes.statusCode, proxyRes.headers);
+          const safeHeaders = { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox' };
+          for (const key of ['content-type', 'content-length', 'cache-control', 'etag']) {
+            if (proxyRes.headers[key] !== undefined) safeHeaders[key] = proxyRes.headers[key];
+          }
+          res.writeHead(proxyRes.statusCode || 502, safeHeaders);
+          proxyRes.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+          });
           proxyRes.pipe(res);
         });
+        res.on('close', () => {
+          if (!res.writableEnded) proxyReq.destroy();
+        });
+        proxyReq.on('timeout', () => proxyReq.destroy(new Error('Thumbnail proxy timed out')));
+        proxyReq.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(502);
+            res.end();
+          }
+        });
+        proxyReq.end();
+        return;
+      }
+
+      if (pathname === '/api/remote-fs/stream' && method === 'GET') {
+        const ip = url.searchParams.get('ip') || (this.connectedPeer ? this.connectedPeer.address : null);
+        const port = parseInt(url.searchParams.get('port'), 10) || (this.connectedPeer ? this.connectedPeer.port : 53318);
+        const remotePath = url.searchParams.get('path');
+        if (!ip || !remotePath || !this.isSafeProxyTarget(ip, port)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid or missing proxy target' }));
+          return;
+        }
+        const headers = { ...this.getPeerAuthHeaders(ip, port) };
+        if (req.headers.range) headers.Range = req.headers.range;
+        const proxyReq = http.request({
+          hostname: ip,
+          port,
+          path: `/v1/fs/stream?path=${encodeURIComponent(remotePath)}`,
+          method: 'GET',
+          headers,
+          agent: this.mediaAgent,
+          timeout: 60000
+        }, (proxyRes) => {
+          const safeHeaders = { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox' };
+          for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'etag']) {
+            if (proxyRes.headers[key] !== undefined) safeHeaders[key] = proxyRes.headers[key];
+          }
+          res.writeHead(proxyRes.statusCode || 502, safeHeaders);
+          proxyRes.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+          });
+          proxyRes.pipe(res);
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) proxyReq.destroy();
+        });
+        proxyReq.on('timeout', () => proxyReq.destroy(new Error('Stream proxy timed out')));
         proxyReq.on('error', () => {
           if (!res.headersSent) {
             res.writeHead(502);
@@ -1733,9 +2018,9 @@ class DesktopEngine {
       // Live Link & Bi-directional Clipboard Sync
       if (pathname === '/api/live/connect' && method === 'POST') {
         const body = await this.readJson(req);
-        if (!body || !body.peer) {
+        if (!body || !body.peer || !this.isSafeProxyTarget(body.peer.address, body.peer.port || 53318)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing peer' }));
+          res.end(JSON.stringify({ error: 'Invalid or missing peer' }));
           return;
         }
         const peer = body.peer;
@@ -1747,8 +2032,15 @@ class DesktopEngine {
           platform: 'desktop',
           accessToken: this.peerAccessToken(peer),
           clipboardSync: true
-        });
+        }, this.getPeerAuthHeaders(peer));
+        if (connectRes.statusCode === 401 || connectRes.statusCode === 403) {
+          this.rememberPeerAccessToken(peer, '');
+        }
         if (connectRes.statusCode === 200) {
+          if (connectRes.body && typeof connectRes.body.accessToken === 'string' && connectRes.body.accessToken) {
+            this.rememberPeerAccessToken(peer, connectRes.body.accessToken);
+          }
+          this.missedPings = 0;
           this.userDisconnected = false;
           this.connectedPeer = peer;
           if (this.transferGateway) {
@@ -1804,17 +2096,25 @@ class DesktopEngine {
       // Clipboard sync proxies
       if (pathname === '/api/remote-clipboard/push' && method === 'POST') {
         const body = await this.readJson(req);
-        if (!body || !body.ip) {
+        if (!body || !body.ip || !this.isSafeProxyTarget(body.ip, body.port || 53318)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Missing ip' }));
+          res.end(JSON.stringify({ error: 'Invalid or missing ip' }));
           return;
         }
         const text = body.text !== undefined ? String(body.text) : this.getClipboardText();
         const hash = crypto.createHash('sha256').update(text).digest('hex');
         this.lastClipboardHash = hash;
+        this.addClipboardHistory(text, hash, 'local');
+        this.broadcastEvent('clipboard_sync', {
+          text,
+          hash,
+          sender: 'local',
+          history: this.clipboardHistory
+        });
         const result = await this.remotePostJson(body.ip, body.port, '/v1/clipboard', {
           text,
           hash,
+          senderDeviceId: this.selfDevice.deviceId,
           sender: this.selfDevice.displayName
         });
         res.writeHead(result.statusCode, { 'Content-Type': 'application/json' });
@@ -1864,13 +2164,21 @@ class DesktopEngine {
           res.end(JSON.stringify({ error: 'File not found' }));
           return;
         }
-        const mime = fsService.getMimeType(target);
+        const rawMime = fsService.getMimeType(target);
+        const isActiveType = /html|svg|xml|javascript/i.test(rawMime);
         const stat = fs.statSync(target);
-        res.writeHead(200, {
-          'Content-Type': mime,
+        const headers = {
+          'Content-Type': isActiveType ? 'application/octet-stream' : rawMime,
           'Content-Length': stat.size,
-          'Cache-Control': 'private, max-age=300'
-        });
+          'Cache-Control': 'private, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': 'sandbox'
+        };
+        if (isActiveType) {
+          const safeName = path.basename(target).replace(/[\r\n"\\]/g, '_');
+          headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+        }
+        res.writeHead(200, headers);
         fs.createReadStream(target).pipe(res);
         return;
       }
@@ -1887,6 +2195,48 @@ class DesktopEngine {
         }
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'File not found' }));
+        return;
+      }
+
+      if (pathname === '/api/received/delete' && method === 'POST') {
+        const body = await this.readJson(req);
+        const rawPath = body && typeof body.path === 'string' ? body.path : '';
+        const real = this.resolveSafeReceivedFile(rawPath);
+        if (!real) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'File not found' }));
+          return;
+        }
+        fs.unlinkSync(real);
+        this.broadcastEvent('received_updated', { deletedPath: real });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ deleted: true, path: real }));
+        return;
+      }
+
+      if (pathname === '/api/received/send' && method === 'POST') {
+        const body = await this.readJson(req);
+        const rawPath = body && typeof body.path === 'string' ? body.path : '';
+        if (!body || !body.peer || !rawPath) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Missing peer or path' }));
+          return;
+        }
+        const real = this.resolveSafeReceivedFile(rawPath);
+        if (!real) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'File not found' }));
+          return;
+        }
+        const stat = fs.statSync(real);
+        this.allowSendPaths([real]);
+        const result = await this.sendFilesToPeer(body.peer, [{
+          name: path.basename(real),
+          path: real,
+          size: stat.size
+        }]);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
         return;
       }
 
@@ -1973,6 +2323,28 @@ class DesktopEngine {
     });
   }
 
+  /**
+   * Resolve a received-file path only when both the lexical path and its
+   * realpath sit inside `storageDir` and point to a regular file.
+   * @param {string} targetPath
+   * @returns {string} Canonical path or empty string.
+   */
+  resolveSafeReceivedFile(targetPath) {
+    if (typeof targetPath !== 'string' || !targetPath || !this.storageDir) return '';
+    try {
+      const rootReal = fs.realpathSync.native(path.resolve(this.storageDir));
+      const lexical = path.resolve(targetPath);
+      if (!fsService.isPathAllowed(lexical, [this.storageDir])) return '';
+      const real = fs.realpathSync.native(lexical);
+      if (real === rootReal || !fsService.isPathAllowed(real, [rootReal])) return '';
+      const stat = fs.statSync(real);
+      return stat.isFile() ? real : '';
+    } catch (err) {
+      logIgnored('resolve received file', err);
+      return '';
+    }
+  }
+
   listReceivedFiles() {
     if (!fs.existsSync(this.storageDir)) return [];
     try {
@@ -1993,6 +2365,34 @@ class DesktopEngine {
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn('Failed to read received directory:', err);
+      return [];
+    }
+  }
+
+  async listReceivedFilesAsync() {
+    try {
+      const entries = await fs.promises.readdir(this.storageDir);
+      const valid = entries.filter((name) => !name.endsWith(protocol.kPartialSuffix));
+      const files = await Promise.all(valid.map(async (name) => {
+        const fullPath = path.join(this.storageDir, name);
+        try {
+          const stat = await fs.promises.stat(fullPath);
+          return {
+            name,
+            path: fullPath,
+            size: stat.size,
+            receivedAt: stat.mtimeMs
+          };
+        } catch (err) {
+          logIgnored('stat received file', err);
+          return null;
+        }
+      }));
+      return files.filter(Boolean).sort((a, b) => b.receivedAt - a.receivedAt);
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        console.warn('Failed to read received directory:', err);
+      }
       return [];
     }
   }
@@ -2036,16 +2436,29 @@ class DesktopEngine {
     // Always advertise the body length. Node defaults to chunked transfer-encoding
     // when it is omitted, and the Android server (as well as several third-party
     // LocalShare peers) only reads Content-Length, which truncated every request body.
-    const opts = { agent: this.httpAgent, highWaterMark: 1024 * 1024, ...options };
+    const opts = { agent: this.transferAgent, highWaterMark: 1024 * 1024, ...options };
     const isStream = body && typeof body.pipe === 'function';
     if (body && !isStream) {
       const length = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body));
       opts.headers = { ...(options.headers || {}), 'Content-Length': String(length) };
     }
     return new Promise((resolve, reject) => {
+      const maxBytes = 4 * 1024 * 1024;
       const req = http.request(opts, (res) => {
+        if (isStream && res.statusCode && res.statusCode >= 300) {
+          body.unpipe(req);
+          body.destroy();
+        }
         let data = '';
-        res.on('data', (c) => { data += c; });
+        let received = 0;
+        res.on('data', (c) => {
+          received += c.length;
+          if (received > maxBytes) {
+            req.destroy(new Error('Response body too large'));
+            return;
+          }
+          data += c;
+        });
         res.on('end', () => {
           let parsed = null;
           try {
@@ -2055,6 +2468,7 @@ class DesktopEngine {
           }
           resolve({ statusCode: res.statusCode, headers: res.headers, body: parsed });
         });
+        res.on('error', reject);
       });
       req.on('socket', (socket) => {
         socket.setNoDelay(true);
@@ -2064,6 +2478,7 @@ class DesktopEngine {
         req.on('timeout', () => req.destroy(new Error('Request timed out')));
       }
       if (isStream) {
+        body.on('error', (err) => req.destroy(err));
         body.pipe(req);
       } else if (body) {
         req.write(body);
@@ -2100,7 +2515,7 @@ class DesktopEngine {
       status: 'connecting',
       startTime: Date.now()
     };
-    this.transfers.unshift(transferEntry);
+    this.recordTransfer(transferEntry);
     this.broadcastEvent('transfer_update', transferEntry);
 
     (async () => {
@@ -2132,7 +2547,9 @@ class DesktopEngine {
     const fileDescriptors = [];
     for (let i = 0; i < fileList.length; i++) {
       const f = fileList[i];
-      const fileId = `file-${i + 1}`;
+      // Scope fileId to the session so an aborted upload never collides with
+      // the next transfer or resumes stale partial bytes from a different file.
+      const fileId = `${sessionId}-file-${i + 1}`;
       f.fileId = fileId;
       fileDescriptors.push(new FileDescriptor({
         fileId,
@@ -2154,7 +2571,8 @@ class DesktopEngine {
       port: peer.port,
       path: '/v1/session',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
+      timeout: 45000,
+      headers: { 'Content-Type': 'application/json', ...this.getPeerAuthHeaders(peer) }
     }, JSON.stringify(sessionReq.toJSON()));
 
     if (sessionRes.statusCode !== 200 || !sessionRes.body || !sessionRes.body.accepted) {
@@ -2164,33 +2582,53 @@ class DesktopEngine {
     // Receivers that advertise `stream` take each file as one continuous request,
     // which keeps the link busy instead of waiting for a reply every few MB.
     const useStream = sessionRes.body.stream === true;
+    const sessionToken = typeof sessionRes.body.sessionToken === 'string' ? sessionRes.body.sessionToken : '';
     const resume = (sessionRes.body && sessionRes.body.resume) || {};
 
-    for (const f of fileList) {
-      if (!f.path || !fs.existsSync(f.path)) {
-        throw new Error(`Local file not found: ${f.name}`);
-      }
-      const finalSha256 = useStream
-        ? await this.streamFileToPeer(peer, sessionId, f, Number(resume[f.fileId]) || 0, transferEntry)
-        : await this.chunkFileToPeer(peer, sessionId, f, transferEntry);
+    try {
+      for (const f of fileList) {
+        if (!f.path || !fs.existsSync(f.path)) {
+          throw new Error(`Local file not found: ${f.name}`);
+        }
+        const finalSha256 = useStream
+          ? await this.streamFileToPeer(peer, sessionId, f, Number(resume[f.fileId]) || 0, transferEntry, sessionToken)
+          : await this.chunkFileToPeer(peer, sessionId, f, transferEntry, sessionToken);
 
-      const commitReq = new CommitRequest({
-        sessionId,
-        fileId: f.fileId,
-        sha256: finalSha256,
-        lastChunk: true
-      });
-      const commitRes = await this.httpRequest({
+        const commitReq = new CommitRequest({
+          sessionId,
+          fileId: f.fileId,
+          sha256: finalSha256,
+          lastChunk: true
+        });
+        const commitHeaders = { 'Content-Type': 'application/json' };
+        if (sessionToken) commitHeaders['x-localshare-session-token'] = sessionToken;
+        const commitRes = await this.httpRequest({
+          hostname: peer.address,
+          port: peer.port,
+          path: '/v1/file/commit',
+          method: 'POST',
+          timeout: 120000,
+          headers: commitHeaders
+        }, JSON.stringify(commitReq.toJSON()));
+
+        if (commitRes.statusCode !== 200 || !commitRes.body || commitRes.body.verified !== true) {
+          throw new Error(`Failed to commit file ${f.name} (HTTP ${commitRes.statusCode})`);
+        }
+      }
+    } catch (err) {
+      // Tell the receiver to drop the active session and partial files immediately
+      // instead of holding the session slot until TTL expiry.
+      const cancelHeaders = { 'Content-Type': 'application/json' };
+      if (sessionToken) cancelHeaders['x-localshare-session-token'] = sessionToken;
+      this.httpRequest({
         hostname: peer.address,
         port: peer.port,
-        path: '/v1/file/commit',
+        path: '/v1/cancel',
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      }, JSON.stringify(commitReq.toJSON()));
-
-      if (commitRes.statusCode !== 200) {
-        throw new Error(`Failed to commit file ${f.name}`);
-      }
+        timeout: 5000,
+        headers: cancelHeaders
+      }, JSON.stringify({ sessionId })).catch((cancelErr) => logIgnored('notify receiver cancel', cancelErr));
+      throw err;
     }
   }
 
@@ -2218,7 +2656,7 @@ class DesktopEngine {
    * @param {object} transferEntry
    * @returns {Promise<string>} SHA-256 of the whole file.
    */
-  async streamFileToPeer(peer, sessionId, f, startOffset, transferEntry) {
+  async streamFileToPeer(peer, sessionId, f, startOffset, transferEntry, sessionToken = '') {
     const READ_BYTES = 2 * 1024 * 1024;
     const size = fs.statSync(f.path).size;
     const offset = Math.max(0, Math.min(startOffset, size));
@@ -2245,7 +2683,7 @@ class DesktopEngine {
         port: peer.port,
         path: '/v1/stream',
         method: 'PUT',
-        agent: this.httpAgent,
+        agent: this.transferAgent,
         highWaterMark: 1024 * 1024,
         timeout: 60000,
         headers: {
@@ -2253,7 +2691,9 @@ class DesktopEngine {
           'Content-Length': String(size - offset),
           [protocol.kHeaderSessionId]: sessionId,
           'x-file-id': f.fileId,
-          'x-offset': String(offset)
+          'x-offset': String(offset),
+          ...(sessionToken ? { 'x-localshare-session-token': sessionToken } : {}),
+          ...this.getPeerAuthHeaders(peer)
         }
       }, (res) => {
         if (res.statusCode !== 200) {
@@ -2296,7 +2736,7 @@ class DesktopEngine {
    * @param {object} transferEntry
    * @returns {Promise<string>} SHA-256 of the whole file.
    */
-  async chunkFileToPeer(peer, sessionId, f, transferEntry) {
+  async chunkFileToPeer(peer, sessionId, f, transferEntry, sessionToken = '') {
     const chunkSize = 4 * 1024 * 1024;
     const hash = crypto.createHash('sha256');
     let offset = 0;
@@ -2307,12 +2747,14 @@ class DesktopEngine {
         port: peer.port,
         path: '/v1/chunk',
         method: 'PUT',
+        timeout: 60000,
         headers: {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(chunk.length),
           [protocol.kHeaderSessionId]: sessionId,
           'x-file-id': f.fileId,
-          'x-offset': String(offset)
+          'x-offset': String(offset),
+          ...(sessionToken ? { 'x-localshare-session-token': sessionToken } : {})
         }
       }, chunk);
 
@@ -2348,7 +2790,7 @@ class DesktopEngine {
         deviceType: 'desktop',
         fingerprint: this.fingerprint,
         port: this.selfDevice.port,
-        protocol: 'https',
+        protocol: 'http',
         download: true
       },
       files: filesMap
@@ -2359,6 +2801,7 @@ class DesktopEngine {
       port: peer.port,
       path: '/api/localsend/v2/prepare-upload',
       method: 'POST',
+      timeout: 45000,
       headers: { 'Content-Type': 'application/json' }
     }, JSON.stringify(prepareBody));
 
@@ -2382,6 +2825,7 @@ class DesktopEngine {
         port: peer.port,
         path: `/api/localsend/v2/upload?sessionId=${encodeURIComponent(sessionId)}&fileId=${encodeURIComponent(f.fileId)}&token=${encodeURIComponent(token)}`,
         method: 'POST',
+        timeout: 120000,
         headers: {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(stat.size)
@@ -2407,13 +2851,15 @@ class DesktopEngine {
    * @param {string} remotePath
    * @returns {Promise<{ statusCode: number, body: any }>}
    */
-  remoteGetJson(ip, port, remotePath) {
+  remoteGetJson(ip, port, remotePath, timeoutMs = 5000) {
+    const parsedPort = parseInt(String(port), 10) || TRANSFER_PORT;
     return this.httpRequest({
       hostname: ip,
-      port: parseInt(port, 10) || TRANSFER_PORT,
+      port: parsedPort,
       path: remotePath,
       method: 'GET',
-      timeout: 5000
+      headers: this.getPeerAuthHeaders(ip, parsedPort),
+      timeout: timeoutMs
     }).catch((err) => ({ statusCode: 502, body: { error: err.message } }));
   }
 
@@ -2423,20 +2869,24 @@ class DesktopEngine {
    * @param {string|number} port
    * @param {string} remotePath
    * @param {object} payload
+   * @param {Record<string, string>} [extraHeaders]
    * @returns {Promise<{ statusCode: number, body: any }>}
    */
-  remotePostJson(ip, port, remotePath, payload) {
+  remotePostJson(ip, port, remotePath, payload, extraHeaders = {}, timeoutMs = 10000) {
     const body = JSON.stringify(payload);
+    const parsedPort = parseInt(String(port), 10) || TRANSFER_PORT;
     return this.httpRequest({
       hostname: ip,
-      port: parseInt(port, 10) || TRANSFER_PORT,
+      port: parsedPort,
       path: remotePath,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body)
+        'Content-Length': Buffer.byteLength(body),
+        ...this.getPeerAuthHeaders(ip, parsedPort),
+        ...extraHeaders
       },
-      timeout: 10000
+      timeout: timeoutMs
     }, body).catch((err) => ({ statusCode: 502, body: { error: err.message } }));
   }
 
@@ -2467,8 +2917,9 @@ class DesktopEngine {
   pullRemoteFile(ip, port, remotePath, name, size) {
     const fileName = fsService.sanitizeFileName(name || remotePath, 'download.bin');
     const destPath = fsService.uniquePath(path.join(this.storageDir, fileName));
+    const partPath = `${destPath}.localshare.part`;
     const transferEntry = {
-      id: `pull-${Date.now()}`,
+      id: `pull-${crypto.randomBytes(6).toString('hex')}`,
       peer: ip,
       files: [fileName],
       totalBytes: Number(size) || 0,
@@ -2477,46 +2928,80 @@ class DesktopEngine {
       status: 'transferring',
       startTime: Date.now()
     };
-    this.transfers.unshift(transferEntry);
+    this.recordTransfer(transferEntry);
     this.broadcastEvent('transfer_update', transferEntry);
 
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let out = null;
+      const cleanupPart = () => {
+        if (out) {
+          try { out.destroy(); } catch (_err) { /* closing failed stream */ }
+          out = null;
+        }
+        try {
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        } catch (err) {
+          logIgnored('remove failed pull part file', err);
+        }
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupPart();
+        transferEntry.status = 'failed';
+        this.broadcastEvent('transfer_update', transferEntry);
+        reject(err);
+      };
+
+      const parsedPort = parseInt(String(port), 10) || TRANSFER_PORT;
       const req = http.get({
         hostname: ip,
-        port: parseInt(port, 10) || TRANSFER_PORT,
+        port: parsedPort,
         path: `/v1/fs/download?path=${encodeURIComponent(remotePath)}`,
-        agent: this.httpAgent,
+        headers: this.getPeerAuthHeaders(ip, parsedPort),
+        agent: this.transferAgent,
         highWaterMark: 1024 * 1024,
         timeout: 30000
       }, (res) => {
         if (res.statusCode !== 200) {
-          transferEntry.status = 'failed';
-          this.broadcastEvent('transfer_update', transferEntry);
           res.resume();
-          reject(new Error(`Remote download failed: HTTP ${res.statusCode}`));
+          fail(new Error(`Remote download failed: HTTP ${res.statusCode}`));
           return;
         }
-        const total = Number(res.headers['content-length']) || transferEntry.totalBytes;
+        const headerLen = Number(res.headers['content-length']);
+        const total = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : transferEntry.totalBytes;
         transferEntry.totalBytes = total;
-        const out = fs.createWriteStream(destPath, { highWaterMark: 2 * 1024 * 1024 });
+        out = fs.createWriteStream(partPath, { highWaterMark: 2 * 1024 * 1024 });
         res.on('data', (chunk) => {
           transferEntry.bytesTransferred += chunk.length;
           this.reportSendProgress(transferEntry);
         });
+        res.on('aborted', () => fail(new Error('Remote download aborted')));
+        res.on('error', fail);
         res.pipe(out);
         out.on('finish', () => {
-          transferEntry.status = 'completed';
-          transferEntry.progress = 100;
-          transferEntry.bytesTransferred = transferEntry.totalBytes;
-          transferEntry.savedPath = destPath;
-          this.broadcastEvent('transfer_update', transferEntry);
-          resolve(destPath);
+          if (settled) return;
+          if (!res.complete || (headerLen > 0 && transferEntry.bytesTransferred !== headerLen)) {
+            fail(new Error(`Remote download truncated (${transferEntry.bytesTransferred}/${headerLen || total} bytes)`));
+            return;
+          }
+          try {
+            const finalPath = fsService.uniquePath(destPath);
+            fs.renameSync(partPath, finalPath);
+            settled = true;
+            transferEntry.status = 'completed';
+            transferEntry.progress = 100;
+            transferEntry.bytesTransferred = transferEntry.totalBytes || transferEntry.bytesTransferred;
+            transferEntry.savedPath = finalPath;
+            this.broadcastEvent('transfer_update', transferEntry);
+            this.broadcastEvent('received_updated', { savedPath: finalPath });
+            resolve(finalPath);
+          } catch (err) {
+            fail(err);
+          }
         });
-        out.on('error', (err) => {
-          transferEntry.status = 'failed';
-          this.broadcastEvent('transfer_update', transferEntry);
-          reject(err);
-        });
+        out.on('error', fail);
       });
       req.on('socket', (socket) => {
         socket.setNoDelay(true);
@@ -2525,11 +3010,7 @@ class DesktopEngine {
       req.on('timeout', () => {
         req.destroy(new Error('Remote download timed out'));
       });
-      req.on('error', (err) => {
-        transferEntry.status = 'failed';
-        this.broadcastEvent('transfer_update', transferEntry);
-        reject(err);
-      });
+      req.on('error', fail);
     });
   }
 
@@ -2558,9 +3039,9 @@ class DesktopEngine {
       clearInterval(this.keepAliveInterval);
       this.keepAliveInterval = null;
     }
-    if (this.httpAgent) {
-      this.httpAgent.destroy();
-    }
+    if (this.controlAgent) this.controlAgent.destroy();
+    if (this.mediaAgent) this.mediaAgent.destroy();
+    if (this.transferAgent) this.transferAgent.destroy();
     // Decline every prompt still waiting for an answer. Clearing only the timers left
     // those requests hanging forever, so the servers never closed and the process
     // stayed alive in the background with no window.

@@ -64,5 +64,18 @@ class ChunkEngineTest {
         assertTrue(finalFile.exists())
         assertEquals(10L, finalFile.length())
     }
+
+    @Test
+    fun testCommitFilePreservesExistingAndDeduplicatesName() {
+        val existing = File(tempDir, "photo.jpg")
+        existing.writeText("original-content")
+
+        chunkEngine.writeChunk("f-dup", 0L, "new-content".toByteArray())
+        val saved = chunkEngine.commitFile("f-dup", "photo.jpg")
+
+        assertEquals("photo (2).jpg", saved.name)
+        assertEquals("original-content", existing.readText())
+        assertEquals("new-content", saved.readText())
+    }
 }
 

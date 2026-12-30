@@ -11,7 +11,8 @@ import {
   ScrollView,
   Alert,
   TextInput,
-  ActivityIndicator
+  ActivityIndicator,
+  Dimensions
 } from 'react-native';
 import { useLocalShare } from '../engine/providers';
 import { useTheme } from '../theme';
@@ -160,6 +161,8 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
   const { theme } = useTheme();
   const peers = eligiblePeers;
   const targetName = targetPeer ? (targetPeer.displayName || targetPeer.address) : '';
+  const remoteClient = useMemo(() => (targetPeer ? new RemoteFsClient(targetPeer) : null), [targetPeer]);
+  const gridRowHeight = useMemo(() => Math.round(110 + Dimensions.get('window').width * 0.02), []);
 
   const [activeCategory, setActiveCategory] = useState('recent');
   const [loadError, setLoadError] = useState('');
@@ -201,59 +204,68 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
     };
   }, []);
 
+  const reqIdRef = React.useRef(0);
+
   const loadStorage = useCallback(async (path) => {
-    if (!targetPeer) return;
+    if (!remoteClient) return;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError('');
     try {
-      const client = new RemoteFsClient(targetPeer);
-      const listing = await client.list(path);
+      const listing = await remoteClient.list(path);
+      if (reqId !== reqIdRef.current) return;
       setCurrentPath(listing.currentPath);
       setParentPath(listing.parentPath);
       setEntries(listing.entries || []);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       logger.error('Remote listing failed:', err);
       setEntries([]);
       setLoadError(describeLoadError(err, targetName));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [targetPeer, targetName]);
+  }, [remoteClient, targetName]);
 
   const loadCategory = useCallback(async (cat) => {
-    if (!targetPeer) return;
+    if (!remoteClient) return;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setLoadError('');
     try {
-      const client = new RemoteFsClient(targetPeer);
       const def = CATEGORIES.find((c) => c.id === cat);
-      const data = await client.categories(def && def.type ? def.type : cat, 90, 0);
+      const data = await remoteClient.categories(def && def.type ? def.type : cat, 90, 0);
+      if (reqId !== reqIdRef.current) return;
       setCategoryEntries(data.entries || []);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       logger.error(`Load category ${cat} failed:`, err);
       setCategoryEntries([]);
       setLoadError(describeLoadError(err, targetName));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [targetPeer, targetName]);
+  }, [remoteClient, targetName]);
 
   const performSearch = useCallback(async (q) => {
-    if (!targetPeer || !q.trim()) return;
+    if (!remoteClient || !q.trim()) return;
+    const reqId = ++reqIdRef.current;
     setIsSearching(true);
     setLoading(true);
+    setLoadError('');
     try {
-      const client = new RemoteFsClient(targetPeer);
-      const data = await client.search(q.trim());
+      const data = await remoteClient.search(q.trim());
+      if (reqId !== reqIdRef.current) return;
       setSearchResults(data.entries || []);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       logger.error('Remote search failed:', err);
       setSearchResults([]);
       setLoadError(describeLoadError(err, targetName));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [targetPeer, targetName]);
+  }, [remoteClient, targetName]);
 
   const handleClearSearch = () => {
     setLoadError('');
@@ -396,7 +408,9 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
     if (mime.startsWith('text/') || mime === 'application/json') {
       setPreviewLoading(true);
       try {
-        const res = await fetch(client.streamUrl(entry.path));
+        const res = await fetch(client.streamUrl(entry.path), {
+          headers: { Range: 'bytes=0-19999' }
+        });
         const text = await res.text();
         setPreviewText(text.slice(0, 20000));
       } catch (err) {
@@ -471,9 +485,8 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
 
   // Render 3-column media thumbnail cell (Photos/Videos)
   const renderMediaThumbnail = ({ item }) => {
-    if (!targetPeer) return null;
-    const client = new RemoteFsClient(targetPeer);
-    const thumbUri = client.thumbnailUrl(item.path, 250);
+    if (!remoteClient) return null;
+    const thumbUri = remoteClient.thumbnailUrl(item.path, 250);
     const isSelected = Boolean(selectedMap[item.path]);
 
     return (
@@ -487,7 +500,7 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
           if (isSelectMode) {
             toggleSelectItem(item);
           } else {
-            setLightboxItem(item);
+            handlePreview(item);
           }
         }}
         onLongPress={() => toggleSelectItem(item)}
@@ -621,7 +634,7 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
 
   const previewMime = preview?.entry?.mimeType || '';
   const previewIsImage = previewMime.startsWith('image/');
-  const clientForLightbox = targetPeer ? new RemoteFsClient(targetPeer) : null;
+  const clientForLightbox = remoteClient;
 
   return (
     <AmbientBackground>
@@ -844,6 +857,15 @@ function FilesBrowser({ targetPeer, eligiblePeers, onPickPeer, navigation }) {
               renderItem={renderMediaThumbnail}
               contentContainerStyle={styles.gridContent}
               columnWrapperStyle={styles.gridColumnWrapper}
+              initialNumToRender={18}
+              maxToRenderPerBatch={15}
+              windowSize={7}
+              removeClippedSubviews
+              getItemLayout={(_data, index) => ({
+                length: gridRowHeight,
+                offset: gridRowHeight * index,
+                index
+              })}
               ListEmptyComponent={
                 <EmptyState
                   title={activeCategory === 'videos' ? 'No videos' : 'No photos'}

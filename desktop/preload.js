@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openItem: (targetPath) => ipcRenderer.invoke('shell:openItem', targetPath),
   showInFolder: (targetPath) => ipcRenderer.invoke('shell:showInFolder', targetPath),
   getAppInfo: () => ipcRenderer.invoke('app:getInfo'),
+  writeClipboardText: (text) => ipcRenderer.invoke('clipboard:writeText', String(text ?? '')),
+  readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
   minimizeWindow: () => ipcRenderer.send('window:minimize'),
   maximizeWindow: () => ipcRenderer.send('window:maximize'),
   closeWindow: () => ipcRenderer.send('window:close'),

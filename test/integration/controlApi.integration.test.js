@@ -3,6 +3,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const { DesktopEngine } = require('../../desktop/engine/desktop-node');
+const { TransferGateway } = require('../../nodejs-assets/nodejs-project/transfer-gateway');
 
 function call(port, requestPath, { headers = {}, method = 'GET', body } = {}) {
   return new Promise((resolve, reject) => {
@@ -236,6 +237,194 @@ describe('Desktop control API is local-only and token-protected', () => {
     } finally {
       engine.storageDir = prevStorageDir;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('POST /api/received/delete removes files inside storageDir and refuses outside paths', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-ctrl-del-'));
+    const sampleFile = path.join(tmpDir, 'delete-me.txt');
+    fs.writeFileSync(sampleFile, 'remove-me', 'utf8');
+    const prevStorageDir = engine.storageDir;
+    engine.storageDir = tmpDir;
+    try {
+      const outside = await call(port, '/api/received/delete', {
+        headers: auth,
+        method: 'POST',
+        body: { path: __filename }
+      });
+      expect(outside.statusCode).toBe(404);
+      expect(fs.existsSync(__filename)).toBe(true);
+
+      const ok = await call(port, '/api/received/delete', {
+        headers: auth,
+        method: 'POST',
+        body: { path: sampleFile }
+      });
+      expect(ok.statusCode).toBe(200);
+      expect(JSON.parse(ok.body).deleted).toBe(true);
+      expect(fs.existsSync(sampleFile)).toBe(false);
+    } finally {
+      engine.storageDir = prevStorageDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('POST /api/received/send transfers a received file to a real peer and refuses outside paths', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-ctrl-send-'));
+    const recvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-ctrl-recv-'));
+    const sampleFile = path.join(tmpDir, 're-share.txt');
+    fs.writeFileSync(sampleFile, 'reshare-content-123', 'utf8');
+    const gateway = new TransferGateway({
+      port: 0,
+      storageDir: recvDir,
+      onSessionRequest: async () => ({ accepted: true })
+    });
+    const prevStorageDir = engine.storageDir;
+    engine.storageDir = tmpDir;
+    try {
+      const gwAddr = await gateway.start();
+      const refused = await call(port, '/api/received/send', {
+        headers: auth,
+        method: 'POST',
+        body: { peer: { address: '127.0.0.1', port: gwAddr.port }, path: __filename }
+      });
+      expect(refused.statusCode).toBe(404);
+
+      const started = await call(port, '/api/received/send', {
+        headers: auth,
+        method: 'POST',
+        body: { peer: { address: '127.0.0.1', port: gwAddr.port, displayName: 'Peer' }, path: sampleFile }
+      });
+      expect(started.statusCode).toBe(200);
+      const { sessionId } = JSON.parse(started.body);
+      const deadline = Date.now() + 5000;
+      let entry = engine.transfers.find((t) => t.id === sessionId);
+      while (Date.now() < deadline && entry && (entry.status === 'connecting' || entry.status === 'transferring')) {
+        await new Promise((r) => setTimeout(r, 25));
+        entry = engine.transfers.find((t) => t.id === sessionId);
+      }
+      expect(entry && entry.status).toBe('completed');
+      expect(fs.readFileSync(path.join(recvDir, 're-share.txt'), 'utf8')).toBe('reshare-content-123');
+    } finally {
+      engine.storageDir = prevStorageDir;
+      await gateway.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(recvDir, { recursive: true, force: true });
+    }
+  });
+
+  test('GET /api/remote-fs/stream proxies remote byte stream with stored peer access token', async () => {
+    let seenToken = '';
+    let seenPath = '';
+    const fakePhone = http.createServer((req, res) => {
+      seenToken = req.headers['x-localshare-token'] || '';
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/v1/fs/stream') {
+        seenPath = u.searchParams.get('path') || '';
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '11' });
+        res.end('stream-body');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => fakePhone.listen(0, '127.0.0.1', resolve));
+    const phonePort = fakePhone.address().port;
+    const prevPeer = engine.connectedPeer;
+    try {
+      const peer = { deviceId: 'stream-phone', address: '127.0.0.1', port: phonePort };
+      engine.connectedPeer = peer;
+      engine.rememberPeerAccessToken(peer, 'phone-secret-77');
+      const res = await call(
+        port,
+        `/api/remote-fs/stream?ip=127.0.0.1&port=${phonePort}&path=${encodeURIComponent('/sdcard/clip.txt')}`,
+        { headers: auth }
+      );
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toBe('stream-body');
+      expect(seenToken).toBe('phone-secret-77');
+      expect(seenPath).toBe('/sdcard/clip.txt');
+    } finally {
+      engine.connectedPeer = prevPeer;
+      engine.rememberPeerAccessToken({ deviceId: 'stream-phone', address: '127.0.0.1', port: phonePort }, '');
+      await new Promise((resolve) => fakePhone.close(resolve));
+    }
+  });
+
+  test('inbound /v1/live/connect stores phone callback accessToken for /api/remote-categories', async () => {
+    const expectedToken = 'phone-cb-token-999';
+    const fakePhone = http.createServer((req, res) => {
+      if (req.headers['x-localshare-token'] !== expectedToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const u = new URL(req.url, 'http://127.0.0.1');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (u.pathname === '/v1/fs/categories') {
+        res.end(JSON.stringify({
+          type: u.searchParams.get('type'),
+          total: 1,
+          entries: [{ name: 'recent_pic.jpg', path: '/sdcard/DCIM/recent_pic.jpg', size: 42 }]
+        }));
+      } else if (u.pathname === '/v1/fs/category-counts') {
+        res.end(JSON.stringify({ images: 1, whatsapp: 3, downloads: 2 }));
+      } else {
+        res.end('{}');
+      }
+    });
+    await new Promise((resolve) => fakePhone.listen(0, '127.0.0.1', resolve));
+    const phonePort = fakePhone.address().port;
+    const fullStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-ctrl-full-'));
+    const fullEngine = new DesktopEngine({ stateFile: path.join(fullStateDir, 'state.json') });
+    fullEngine.controlPort = 0;
+    try {
+      await fullEngine.start();
+      const fullAuth = { 'x-localshare-control-token': fullEngine.controlToken };
+      const connectRes = await call(fullEngine.transferGateway.port, '/v1/live/connect', {
+        method: 'POST',
+        body: {
+          pairingCode: fullEngine.pairingCode,
+          deviceId: 'phone-qr-cb',
+          displayName: 'Test Android',
+          platform: 'android',
+          address: '127.0.0.1',
+          port: phonePort,
+          accessToken: expectedToken
+        }
+      });
+      expect(connectRes.statusCode).toBe(200);
+
+      const catRes = await call(
+        fullEngine.controlPort,
+        `/api/remote-categories?ip=127.0.0.1&port=${phonePort}&type=recent&limit=200&offset=0`,
+        { headers: fullAuth }
+      );
+      expect(catRes.statusCode).toBe(200);
+      const catJson = JSON.parse(catRes.body);
+      expect(catJson.total).toBe(1);
+      expect(catJson.entries[0].name).toBe('recent_pic.jpg');
+
+      const countsRes = await call(
+        fullEngine.controlPort,
+        `/api/remote-category-counts?ip=127.0.0.1&port=${phonePort}`,
+        { headers: fullAuth }
+      );
+      expect(countsRes.statusCode).toBe(200);
+      expect(JSON.parse(countsRes.body).whatsapp).toBe(3);
+
+      // Clear token and confirm real 401 is forwarded instead of faking 0 files.
+      fullEngine.rememberPeerAccessToken({ deviceId: 'phone-qr-cb', address: '127.0.0.1', port: phonePort }, '');
+      const unauthRes = await call(
+        fullEngine.controlPort,
+        `/api/remote-categories?ip=127.0.0.1&port=${phonePort}&type=recent&limit=200&offset=0`,
+        { headers: fullAuth }
+      );
+      expect(unauthRes.statusCode).toBe(401);
+    } finally {
+      await fullEngine.stop();
+      fs.rmSync(fullStateDir, { recursive: true, force: true });
+      await new Promise((resolve) => fakePhone.close(resolve));
     }
   });
 });

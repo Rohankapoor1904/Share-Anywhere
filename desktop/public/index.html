@@ -741,67 +741,6 @@
     </div>
   </div>
 
-  <!-- Hidden Compatibility Mounts for Legacy Elements / Listeners -->
-  <div style="display: none;" aria-hidden="true">
-    <span id="self-ip">127.0.0.1:53318</span>
-    <span id="self-device-name">Windows PC</span>
-    <span id="self-device-details">127.0.0.1:53318</span>
-    <span id="telemetry-lan-ip">--</span>
-    <span id="telemetry-ports">53318 / 53317</span>
-    <span id="telemetry-peer-count">0</span>
-    <button id="btn-telemetry-clipboard"></button>
-    <button id="btn-telemetry-scan"></button>
-    <div id="live-connection-banner"></div>
-    <span id="live-banner-peer">Device</span>
-    <button id="live-banner-clip-btn"></button>
-    <button id="live-banner-disconnect-btn"></button>
-    <div id="state-unconnected"></div>
-    <div id="state-connected"></div>
-    <div id="hero-device-avatar"></div>
-    <span id="hero-device-name">Phone</span>
-    <span id="hero-device-sub">192.168.1.100</span>
-    <div id="hero-battery-badge"></div>
-    <span id="hero-battery-text">--%</span>
-    <div id="hero-storage-badge"></div>
-    <span id="hero-storage-text">-- GB</span>
-    <button id="btn-hero-disconnect"></button>
-    <div id="hero-dropzone"></div>
-    <span id="hero-target-name">Phone</span>
-    <button id="btn-hero-browse"></button>
-    <input type="text" id="hero-search-input" />
-    <button id="btn-clear-search"></button>
-    <div id="hero-clipboard-drawer"></div>
-    <div id="drawer-toggle"></div>
-    <div id="drawer-arrow"></div>
-    <div id="drawer-body"></div>
-    <button id="btn-open-folder"></button>
-    <span id="devices-badge">0</span>
-    <div id="remote-peer-chips"></div>
-    <button id="btn-remote-up"></button>
-    <span id="remote-current-path">/</span>
-    <button id="btn-remote-refresh"></button>
-    <div id="remote-files-list"></div>
-    <button id="btn-remote-clipboard-push"></button>
-    <button id="btn-remote-clipboard-pull"></button>
-    <!-- Legacy nav-item buttons for querySelectorAll('.nav-item') -->
-    <div class="nav-menu">
-      <button class="nav-item" data-tab="devices"></button>
-      <button class="nav-item" data-tab="radar"></button>
-      <button class="nav-item" data-tab="share"></button>
-      <button class="nav-item" data-tab="transfers"></button>
-      <button class="nav-item" data-tab="received"></button>
-      <button class="nav-item" data-tab="remotefiles"></button>
-      <button class="nav-item" data-tab="settings"></button>
-    </div>
-    <div id="tab-devices" class="tab-pane"></div>
-    <div id="tab-radar" class="tab-pane"></div>
-    <div id="tab-share" class="tab-pane"></div>
-    <div id="tab-transfers" class="tab-pane"></div>
-    <div id="tab-received" class="tab-pane"></div>
-    <div id="tab-remotefiles" class="tab-pane"></div>
-    <div id="tab-settings" class="tab-pane"></div>
-  </div>
-
   <!-- Manual IP Modal -->
   <div id="modal-manual" class="modal-overlay">
     <div class="modal-card">
@@ -944,6 +883,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Desktop Context Menu -->
+  <div id="op-context-menu" class="op-context-menu" role="menu" tabindex="-1" aria-hidden="true" style="display: none;"></div>
 
   <!-- Desktop Toast Container -->
   <div id="desktop-toast-container" class="desktop-toast-container"></div>

@@ -76,4 +76,36 @@ describe('SendController remote cancellation', () => {
     expect(cancelled).toEqual({ sessionId: 'sess-cancel' });
     expect(JSON.parse(request.body)).toEqual({ sessionId: 'remote-cancel' });
   });
+
+  test('retryTransfer replays remembered outgoing send and rejects unknown session', async () => {
+    const events = new EngineEventEmitter();
+    const controller = buildController(events);
+    await expect(controller.retryTransfer('nonexistent')).rejects.toThrow(/No retryable outgoing transfer/);
+
+    let sessionCalls = 0;
+    const retryServer = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        sessionCalls += 1;
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ accepted: false, reason: 'test_reject' }));
+      });
+    });
+    const rPort = await listenOnRandomPort(retryServer);
+    try {
+      const peer = { address: '127.0.0.1', port: rPort, displayName: 'TestPeer', deviceId: 'p-retry' };
+      const files = [{ id: 'f1', name: 'sample.txt', size: 4, path: '/tmp/sample.txt' }];
+      const failedIds = [];
+      events.on(EngineEventType.TRANSFER_FAILED, (p) => failedIds.push(p));
+
+      await expect(controller.send(peer, files)).rejects.toThrow();
+      expect(failedIds).toHaveLength(1);
+      expect(failedIds[0].direction).toBe('send');
+
+      await expect(controller.retryTransfer(failedIds[0].sessionId)).rejects.toThrow();
+      expect(sessionCalls).toBe(2);
+    } finally {
+      await new Promise((resolve) => retryServer.close(resolve));
+    }
+  });
 });

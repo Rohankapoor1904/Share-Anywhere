@@ -177,4 +177,102 @@ describe('DesktopEngine Self-Discovery Filter Tests (§8)', () => {
     )).rejects.toMatchObject({ code: 'ESENDPATH' });
     expect(engine.transfers).toHaveLength(0);
   });
+
+  test('resolveSafeReceivedFile allows files inside storageDir and rejects outside paths and directories', () => {
+    const storageDir = path.join(tmpDir, 'received');
+    fs.mkdirSync(storageDir, { recursive: true });
+    const insideFile = path.join(storageDir, 'photo.jpg');
+    const outsideFile = path.join(tmpDir, 'outside.txt');
+    fs.writeFileSync(insideFile, 'img');
+    fs.writeFileSync(outsideFile, 'out');
+    engine.storageDir = storageDir;
+
+    expect(engine.resolveSafeReceivedFile(insideFile)).toBe(fs.realpathSync.native(insideFile));
+    expect(engine.resolveSafeReceivedFile(storageDir)).toBe('');
+    expect(engine.resolveSafeReceivedFile(outsideFile)).toBe('');
+    expect(engine.resolveSafeReceivedFile(path.join(storageDir, '..', 'outside.txt'))).toBe('');
+  });
+
+  test('recordTransfer caps history at 100 entries and updates existing records in place', () => {
+    for (let i = 0; i < 120; i++) {
+      engine.recordTransfer({ id: `tx-${i}`, fileName: `file-${i}.txt`, status: 'completed', timestamp: i });
+    }
+    expect(engine.transfers).toHaveLength(100);
+    expect(engine.transfers[0].id).toBe('tx-119');
+
+    engine.recordTransfer({ id: 'tx-119', status: 'failed' });
+    expect(engine.transfers).toHaveLength(100);
+    expect(engine.transfers[0].status).toBe('failed');
+  });
+
+  test('rememberPeerAccessToken persists token and supplies getPeerAuthHeaders', () => {
+    const peer = { deviceId: 'dev-auth-1', address: '10.10.0.5', port: 53318 };
+    engine.rememberPeerAccessToken(peer, 'secret-tok-123');
+    expect(engine.getPeerAuthHeaders(peer)).toEqual({ 'x-localshare-token': 'secret-tok-123' });
+    expect(engine.state.peerAccessTokens['id:dev-auth-1']).toBe('secret-tok-123');
+
+    engine.rememberPeerAccessToken(peer, '');
+    expect(engine.getPeerAuthHeaders(peer)).toEqual({});
+  });
+
+  test('listReceivedFilesAsync reads stored files asynchronously', async () => {
+    const storageDir = path.join(tmpDir, 'recv-async');
+    fs.mkdirSync(storageDir, { recursive: true });
+    fs.writeFileSync(path.join(storageDir, 'doc.pdf'), 'pdfbytes');
+    engine.storageDir = storageDir;
+
+    const list = await engine.listReceivedFilesAsync();
+    expect(list).toHaveLength(1);
+    expect(list[0].name).toBe('doc.pdf');
+    expect(list[0].size).toBe(8);
+  });
+
+  test('sendViaLocalShare uses session-scoped fileIds and notifies /v1/cancel on unverified commit', async () => {
+    const http = require('http');
+    const srcFile = path.join(tmpDir, 'payload.bin');
+    fs.writeFileSync(srcFile, Buffer.from('hello-localshare'));
+    const seen = [];
+    let cancelReceived = null;
+    const cancelPromise = new Promise((resolve) => { cancelReceived = resolve; });
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        seen.push({ url: req.url, body: raw, headers: req.headers });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url === '/v1/session') {
+          res.end(JSON.stringify({ accepted: true, stream: true, sessionToken: 'tok-xyz', resume: {} }));
+        } else if (req.url === '/v1/stream') {
+          res.end(JSON.stringify({ received: 16 }));
+        } else if (req.url === '/v1/file/commit') {
+          res.end(JSON.stringify({ verified: false }));
+        } else if (req.url === '/v1/cancel') {
+          res.end(JSON.stringify({ cancelled: true }));
+          cancelReceived(raw);
+        } else {
+          res.end('{}');
+        }
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    try {
+      const entry = { bytesTransferred: 0, totalBytes: 16, startTime: Date.now() };
+      await expect(engine.sendViaLocalShare(
+        { address: '127.0.0.1', port, displayName: 'Phone' },
+        [{ name: 'payload.bin', path: srcFile, size: 16, type: 'application/octet-stream' }],
+        entry,
+        'sess-scope-1'
+      )).rejects.toThrow(/Failed to commit/);
+      const cancelBody = JSON.parse(await cancelPromise);
+      expect(cancelBody).toEqual({ sessionId: 'sess-scope-1' });
+      const sessReq = JSON.parse(seen.find((r) => r.url === '/v1/session').body);
+      expect(sessReq.files[0].fileId).toBe('sess-scope-1-file-1');
+      const cancelReq = seen.find((r) => r.url === '/v1/cancel');
+      expect(cancelReq.headers['x-localshare-session-token']).toBe('tok-xyz');
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });

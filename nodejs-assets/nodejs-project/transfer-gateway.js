@@ -169,7 +169,7 @@ class TransferGateway {
    * @param {(progress: object) => void} [options.onProgress]
    * @param {(file: object) => void} [options.onFileReceived]
    * @param {(clip: object) => void} [options.onClipboardReceived]
-   * @param {(peer: object) => void} [options.onLiveConnected]
+   * @param {(peer: object, meta?: { accessToken?: string }) => void} [options.onLiveConnected]
    * @param {() => void} [options.onLiveDisconnected]
    * @param {{ readText: () => string, writeText: (text: string) => boolean }} [options.clipboardAdapter]
    */
@@ -275,6 +275,7 @@ class TransferGateway {
         if (settled) return;
         if (index >= this.portCandidates.length) {
           settled = true;
+          this.server = null;
           reject(Object.assign(new Error('No available transfer port'), { code: 'EADDRINUSE' }));
           return;
         }
@@ -288,6 +289,7 @@ class TransferGateway {
             return;
           }
           settled = true;
+          this.server = null;
           reject(err);
         };
         server.once('error', onError);
@@ -342,15 +344,18 @@ class TransferGateway {
         Promise.all(pending).then(() => resolve());
       };
 
-      if (!this.server) {
+      if (!this.server || !this.server.listening) {
+        this.server = null;
         waitStreamsClosed();
         return;
       }
-      this.server.close(() => waitStreamsClosed());
+      const server = this.server;
+      this.server = null;
+      server.close(() => waitStreamsClosed());
       // close() waits for every open connection. Drop keep-alive and in-flight ones
       // (a phone's ping, a half-finished upload, which stays resumable) so the app can exit.
-      if (typeof this.server.closeAllConnections === 'function') {
-        this.server.closeAllConnections();
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
       }
     });
   }
@@ -726,10 +731,14 @@ class TransferGateway {
             }
           }
 
+          const remainingFileIds = new Set(
+            sessionFiles.map((file) => file && file.fileId).filter(Boolean)
+          );
           this.activeSessions.set(sessionReq.sessionId, {
             ...sessionReq,
             createdAt: Date.now(),
-            lastActivityAt: Date.now()
+            lastActivityAt: Date.now(),
+            remainingFileIds
           });
 
           this.sessionMetrics.set(sessionReq.sessionId, {
@@ -975,6 +984,15 @@ class TransferGateway {
           // Atomic rename from partial to final
           fs.renameSync(partPath, finalPath);
           const stat = fs.statSync(finalPath);
+          let remainingFiles = 0;
+          if (session.remainingFileIds instanceof Set) {
+            session.remainingFileIds.delete(fileId);
+            remainingFiles = session.remainingFileIds.size;
+            if (remainingFiles === 0) {
+              this.activeSessions.delete(sessionId);
+              this.sessionMetrics.delete(sessionId);
+            }
+          }
 
           if (this.onFileReceived) {
             this.onFileReceived({
@@ -983,7 +1001,8 @@ class TransferGateway {
               fileName: path.basename(finalPath),
               savedPath: finalPath,
               fileSize: stat.size,
-              totalBytes: stat.size
+              totalBytes: stat.size,
+              remainingFiles
             });
           }
 
@@ -997,6 +1016,18 @@ class TransferGateway {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(resp.toJSON()));
         } else {
+          try {
+            if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+          } catch (err) {
+            logCallbackError('remove corrupt partial file', err);
+          }
+          if (session.remainingFileIds instanceof Set) {
+            session.remainingFileIds.delete(fileId);
+            if (session.remainingFileIds.size === 0) {
+              this.activeSessions.delete(sessionId);
+              this.sessionMetrics.delete(sessionId);
+            }
+          }
           const resp = new CommitResponse({
             sessionId,
             fileId,
@@ -1206,7 +1237,28 @@ class TransferGateway {
         }
         const target = this.resolveReadableFile(res, requested);
         if (!target) return;
+        const ext = path.extname(target).toLowerCase();
+        const isVideo = ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.3gp', '.m4v', '.wmv', '.flv'].includes(ext);
+        const isThumbImage = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
+        if (isVideo || !isThumbImage) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thumbnail unavailable for this file type' }));
+          return;
+        }
+        try {
+          const stat = fs.statSync(target);
+          if (stat.size > 5 * 1024 * 1024) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Image too large for unresized thumbnail' }));
+            return;
+          }
+        } catch (_err) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'File not found' }));
+          return;
+        }
         res.setHeader('Cache-Control', 'public, max-age=300');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         this.streamFile(req, res, target);
         return;
       }
@@ -1276,9 +1328,10 @@ class TransferGateway {
         }
 
         this.connectedPeer = peerInfo;
+        const callbackToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
         if (this.onLiveConnected) {
           try {
-            this.onLiveConnected(peerInfo);
+            this.onLiveConnected(peerInfo, { accessToken: callbackToken });
           } catch (err) {
             logCallbackError('onLiveConnected', err);
           }

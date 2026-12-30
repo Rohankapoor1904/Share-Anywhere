@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EngineEventType } from './EngineEvents';
 import { NativeBridge } from '../native/NativeBridge';
@@ -112,6 +112,9 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
     setSelfDevice(nodeInstance.getSelfDevice());
     setIsDiscovering(nodeInstance.isDiscovering());
+    if (nodeInstance.pairing && nodeInstance.pairing.settings) {
+      setSettings((prev) => ({ ...prev, ...nodeInstance.pairing.settings }));
+    }
     setConnectedPeer(nodeInstance.connectedPeer || null);
     setLiveClipboardEnabled(nodeInstance.liveClipboardEnabled !== false);
     if (typeof nodeInstance.getNearbyState === 'function') {
@@ -156,6 +159,16 @@ export function LocalShareProvider({ children, nodeInstance }) {
       setSelfDevice(device && typeof device.toJSON === 'function' ? device.toJSON() : { ...device });
     });
 
+    const unsubEngineState = nodeInstance.events.on(EngineEventType.ENGINE_STATE_CHANGED, (state) => {
+      if (state && typeof state.discovering === 'boolean') {
+        setIsDiscovering(state.discovering);
+      }
+    });
+
+    const unsubPairingSettings = nodeInstance.events.on('PAIRING_SETTINGS_UPDATED', (nextSettings) => {
+      setSettings((prev) => ({ ...prev, ...nextSettings }));
+    });
+
     const unsubFound = nodeInstance.events.on(EngineEventType.PEER_FOUND, () => {
       setPeers([...nodeInstance.getPeers()]);
     });
@@ -172,22 +185,51 @@ export function LocalShareProvider({ children, nodeInstance }) {
       setActiveChallenge(challenge);
     });
 
+    const unsubChallengeDismissed = nodeInstance.events.on('PIN_CHALLENGE_DISMISSED', ({ sessionId }) => {
+      setActiveChallenge((prev) => (prev && prev.sessionId === sessionId ? null : prev));
+    });
+
+    const lastProgressAt = new Map();
+    const boundTransfers = (list) => {
+      if (list.length <= 120) return list;
+      const active = [];
+      const terminal = [];
+      for (const item of list) {
+        if (item.status === 'queued' || item.status === 'in_progress') {
+          active.push(item);
+        } else if (terminal.length < 100) {
+          terminal.push(item);
+        }
+      }
+      return [...active, ...terminal];
+    };
+
     const unsubQueued = nodeInstance.events.on(EngineEventType.TRANSFER_QUEUED, (transfer) => {
-      setTransfers((prev) => upsertTransfer(prev, transfer, 'queued'));
+      setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'queued')));
     });
 
     const unsubProgress = nodeInstance.events.on(EngineEventType.TRANSFER_PROGRESS, (transfer) => {
-      setTransfers((prev) => upsertTransfer(prev, transfer, 'in_progress'));
+      const key = transfer?.sessionId || transfer?.fileName || 'default';
+      const now = Date.now();
+      const done = transfer?.totalBytes > 0 && transfer?.transferredBytes >= transfer.totalBytes;
+      if (!done && now - (lastProgressAt.get(key) || 0) < 150) return;
+      lastProgressAt.set(key, now);
+      setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'in_progress')));
     });
 
     const unsubCompleted = nodeInstance.events.on(EngineEventType.TRANSFER_COMPLETED, (transfer) => {
+      const key = transfer?.sessionId || transfer?.fileName;
+      if (key) lastProgressAt.delete(key);
+      let completedToPersist = null;
       setTransfers((prev) => {
-        const updated = upsertTransfer(prev, transfer, 'completed');
-        const completedOnly = updated.filter((t) => t.status === 'completed').slice(0, 50);
-        AsyncStorage.setItem('@localshare:transfer_history', JSON.stringify(completedOnly))
-          .catch((err) => logger.warn('Failed to save transfer history:', err));
+        const updated = boundTransfers(upsertTransfer(prev, transfer, 'completed'));
+        completedToPersist = updated.filter((t) => t.status === 'completed').slice(0, 50);
         return updated;
       });
+      if (completedToPersist) {
+        AsyncStorage.setItem('@localshare:transfer_history', JSON.stringify(completedToPersist))
+          .catch((err) => logger.warn('Failed to save transfer history:', err));
+      }
       if (transfer.direction === 'receive' && transfer.file) {
         setReceivedFiles((prev) => {
           const exists = prev.some((f) => f.path === transfer.file.path || f.name === transfer.file.name);
@@ -197,11 +239,15 @@ export function LocalShareProvider({ children, nodeInstance }) {
     });
 
     const unsubFailed = nodeInstance.events.on(EngineEventType.TRANSFER_FAILED, (transfer) => {
-      setTransfers((prev) => upsertTransfer(prev, transfer, 'failed'));
+      const key = transfer?.sessionId || transfer?.fileName;
+      if (key) lastProgressAt.delete(key);
+      setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'failed')));
     });
 
     const unsubCancelled = nodeInstance.events.on(EngineEventType.TRANSFER_CANCELLED, (transfer) => {
-      setTransfers((prev) => upsertTransfer(prev, transfer, 'cancelled'));
+      const key = transfer?.sessionId || transfer?.fileName;
+      if (key) lastProgressAt.delete(key);
+      setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'cancelled')));
     });
 
     const unsubLive = nodeInstance.events.on('LIVE_STATUS_CHANGED', (status) => {
@@ -244,10 +290,13 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
     return () => {
       unsubSelf();
+      unsubEngineState();
+      unsubPairingSettings();
       unsubFound();
       unsubLost();
       unsubUpdated();
       unsubChallenge();
+      unsubChallengeDismissed();
       unsubQueued();
       unsubProgress();
       unsubCompleted();
@@ -266,14 +315,14 @@ export function LocalShareProvider({ children, nodeInstance }) {
   const startDiscovery = useCallback(async () => {
     if (nodeInstance) {
       await nodeInstance.startDiscovery();
-      setIsDiscovering(true);
+      setIsDiscovering(nodeInstance.isDiscovering());
     }
   }, [nodeInstance]);
 
   const stopDiscovery = useCallback(async () => {
     if (nodeInstance) {
       await nodeInstance.stopDiscovery();
-      setIsDiscovering(false);
+      setIsDiscovering(nodeInstance.isDiscovering());
     }
   }, [nodeInstance]);
 
@@ -297,8 +346,11 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
   const retryTransfer = useCallback((sessionId) => {
     if (nodeInstance) {
-      nodeInstance.retryTransfer(sessionId);
+      return Promise.resolve(nodeInstance.retryTransfer(sessionId)).catch((err) => {
+        logger.warn('Retry transfer failed:', err.message);
+      });
     }
+    return Promise.resolve();
   }, [nodeInstance]);
 
   const respondPinChallenge = useCallback((pin) => {
@@ -348,7 +400,7 @@ export function LocalShareProvider({ children, nodeInstance }) {
   const connectToPeer = useCallback(async (peer) => {
     if (nodeInstance && typeof nodeInstance.connectToPeer === 'function') {
       const res = await nodeInstance.connectToPeer(peer);
-      setConnectedPeer(peer);
+      setConnectedPeer(nodeInstance.connectedPeer || peer);
       return res;
     }
   }, [nodeInstance]);
@@ -368,6 +420,13 @@ export function LocalShareProvider({ children, nodeInstance }) {
     }
     return liveClipboardEnabled;
   }, [nodeInstance, liveClipboardEnabled]);
+
+  const pushClipboard = useCallback(async (text) => {
+    if (nodeInstance && typeof nodeInstance.pushClipboard === 'function') {
+      return nodeInstance.pushClipboard(text);
+    }
+    return false;
+  }, [nodeInstance]);
 
   const toggleAutoReconnect = useCallback(() => {
     setAutoReconnect((prev) => {
@@ -416,7 +475,7 @@ export function LocalShareProvider({ children, nodeInstance }) {
     setToastMessage(msg);
   }, []);
 
-  const value = {
+  const value = useMemo(() => ({
     selfDevice,
     peers,
     transfers,
@@ -447,6 +506,7 @@ export function LocalShareProvider({ children, nodeInstance }) {
     connectToPeer,
     disconnectLive,
     toggleLiveClipboard,
+    pushClipboard,
     toggleAutoReconnect,
     setNearbyEnabled,
     startOfflinePc,
@@ -454,7 +514,16 @@ export function LocalShareProvider({ children, nodeInstance }) {
     respondOfflinePc,
     stopOfflinePc,
     showToast
-  };
+  }), [
+    selfDevice, peers, transfers, receivedFiles, isDiscovering, activeChallenge,
+    settings, connectedPeer, connectedPeerTelemetry, clipboardHistory, autoReconnect,
+    toastMessage, liveClipboardEnabled, nearbyState, offlinePcState, startDiscovery,
+    stopDiscovery, scanSubnet, sendFiles, cancelTransfer, retryTransfer,
+    respondPinChallenge, dismissPinChallenge, updateSettings, setDisplayName,
+    addManualPeer, connectToPeer, disconnectLive, toggleLiveClipboard, pushClipboard,
+    toggleAutoReconnect, setNearbyEnabled, startOfflinePc, startOfflinePcManual,
+    respondOfflinePc, stopOfflinePc, showToast
+  ]);
 
   return (
     <LocalShareContext.Provider value={value}>
@@ -482,7 +551,7 @@ export function useLocalShare() {
       toastMessage: null,
       isLiveConnected: false,
       liveClipboardEnabled: true,
-      nearbyState: { supported: false, enabled: true, reason: '' },
+      nearbyState: { supported: false, enabled: true, active: false, reason: '', error: '', bluetoothOn: true, locationOn: true },
       offlinePcState: { phase: 'idle' },
       startDiscovery: async () => {},
       stopDiscovery: async () => {},
@@ -498,6 +567,7 @@ export function useLocalShare() {
       connectToPeer: async () => {},
       disconnectLive: async () => {},
       toggleLiveClipboard: () => true,
+      pushClipboard: async () => false,
       toggleAutoReconnect: () => {},
       setNearbyEnabled: async () => {},
       startOfflinePc: async () => {},

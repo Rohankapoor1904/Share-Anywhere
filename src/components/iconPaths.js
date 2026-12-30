@@ -184,6 +184,9 @@ export const ICON_PATHS = {
     { t: 'path', d: 'M5 12h14' },
     { t: 'path', d: 'M13 6l6 6-6 6' }
   ],
+  'chevron-left': [
+    { t: 'path', d: 'M15 6l-6 6 6 6' }
+  ],
   'chevron-right': [
     { t: 'path', d: 'M9 6l6 6-6 6' }
   ],

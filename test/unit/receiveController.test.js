@@ -95,6 +95,72 @@ describe('ReceiveController Incoming Session Tests (§6, §8)', () => {
     expect(failed.errorMessage).toBe('Session expired');
   });
 
+  test('handleFileReceived keeps multi-file session alive until all files finish', async () => {
+    const { events, trustStore, controller } = buildController();
+    await trustStore.trust('multi-device', 'FP-MULTI');
+    await controller.handleIncomingSession({
+      sessionId: 'sess-multi',
+      sender: { deviceId: 'multi-device', fingerprint: 'FP-MULTI', displayName: 'Multi', port: 53318 },
+      files: [
+        { fileId: 'f-1', fileName: 'one.bin', fileSize: 10, sha256: 'x' },
+        { fileId: 'f-2', fileName: 'two.bin', fileSize: 20, sha256: 'y' }
+      ]
+    });
+
+    const emitted = [];
+    events.on(EngineEventType.TRANSFER_COMPLETED, (p) => emitted.push(p));
+
+    controller.handleFileReceived({
+      sessionId: 'sess-multi',
+      fileId: 'f-1',
+      fileName: 'one.bin',
+      savedPath: '/tmp/one.bin',
+      fileSize: 10,
+      totalBytes: 30
+    });
+    expect(controller.incomingSessions.has('sess-multi')).toBe(true);
+    expect(emitted[0].status).toBe('in_progress');
+
+    controller.handleFileReceived({
+      sessionId: 'sess-multi',
+      fileId: 'f-2',
+      fileName: 'two.bin',
+      savedPath: '/tmp/two.bin',
+      fileSize: 20,
+      totalBytes: 30
+    });
+    expect(controller.incomingSessions.has('sess-multi')).toBe(false);
+    expect(emitted[1].status).toBe('completed');
+  });
+
+  test('Phone-to-phone live-conn requests emit direct approve instead of pin display deadlock', async () => {
+    const { NativeBridge } = require('../../src/native/NativeBridge');
+    const origAvail = NativeBridge.isAvailable;
+    const origRespond = NativeBridge.respondToSession;
+    NativeBridge.isAvailable = () => true;
+    NativeBridge.respondToSession = () => Promise.resolve(true);
+    try {
+      const { events, controller } = buildController();
+      const challenges = [];
+      events.on(EngineEventType.PIN_CHALLENGE_REQUESTED, (c) => challenges.push(c));
+
+      await controller.handleIncomingSession({
+        sessionId: 'live-conn-abc123',
+        sender: { deviceId: 'phone-b', displayName: 'Phone B', fingerprint: 'FP-B', platform: 'android', port: 53318 },
+        files: [{ fileId: 'live-link', fileName: 'Live connection & file access', fileSize: 0 }]
+      });
+
+      const last = challenges[challenges.length - 1];
+      expect(last).toBeDefined();
+      expect(last.mode).toBe('approve');
+      expect(last.sessionId).toBe('live-conn-abc123');
+      expect(controller.pendingApprovals.has('live-conn-abc123')).toBe(true);
+    } finally {
+      NativeBridge.isAvailable = origAvail;
+      NativeBridge.respondToSession = origRespond;
+    }
+  });
+
   test('handleFileReceived clears the tracked session', async () => {
     const { trustStore, controller } = buildController();
     await trustStore.trust('done-device', 'FP-DONE');

@@ -69,6 +69,34 @@ function chunkHeaders(sessionId, desc, offset) {
 }
 
 /**
+ * fetch() with an upper-bound timeout while still respecting an external AbortSignal.
+ * @param {string} url
+ * @param {object} options
+ * @param {number} timeoutMs
+ * @param {AbortSignal} [externalSignal]
+ */
+async function fetchWithTimeout(url, options, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
  * Read a byte range from a local file via react-native-fs (real OS filesystem access).
  * @param {object} file
  * @param {number} offset
@@ -115,8 +143,28 @@ export class SendController {
     this.selfDevice = selfDevice;
     this.nearby = nearby || null;
 
-    /** @type {Map<string, { abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }>} */
+    /** @type {Map<string, { abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string, sessionToken?: string }>} */
     this.activeTransfers = new Map();
+    /** @type {Map<string, { peer: object, files: Array<object> }>} */
+    this.recentOutgoing = new Map();
+  }
+
+  _rememberOutgoing(sessionId, peer, files) {
+    this.recentOutgoing.set(sessionId, { peer, files });
+    while (this.recentOutgoing.size > 50) {
+      const oldestKey = this.recentOutgoing.keys().next().value;
+      if (oldestKey) this.recentOutgoing.delete(oldestKey);
+    }
+  }
+
+  /**
+   * Re-attempt a previously failed/cancelled outgoing transfer session.
+   * @param {string} sessionId
+   */
+  async retryTransfer(sessionId) {
+    const prev = this.recentOutgoing.get(sessionId);
+    if (!prev) throw new Error(`No retryable outgoing transfer found for session ${sessionId}`);
+    return this.send(prev.peer, prev.files);
   }
 
   /**
@@ -131,12 +179,12 @@ export class SendController {
         logger.warn('Failed to invoke native cancelSession:', err.message);
       }
     }
-    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string } | undefined} */
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string, sessionToken?: string } | undefined} */
     const active = this.activeTransfers.get(sessionId);
     if (active) {
       active.isCancelled = true;
       active.abortController.abort();
-      if (active.cancelUrl) this._notifyRemoteCancel(active.cancelUrl, active.remoteSessionId);
+      if (active.cancelUrl) this._notifyRemoteCancel(active.cancelUrl, active.remoteSessionId, active.sessionToken);
       this.activeTransfers.delete(sessionId);
       this.events.emit(EngineEventType.TRANSFER_CANCELLED, { sessionId });
       logger.info(`Transfer session ${sessionId} cancelled by user`);
@@ -149,13 +197,18 @@ export class SendController {
    * @param {string} cancelUrl
    * @param {string} [remoteSessionId]
    */
-  _notifyRemoteCancel(cancelUrl, remoteSessionId) {
+  _notifyRemoteCancel(cancelUrl, remoteSessionId, sessionToken = '') {
     const body = remoteSessionId ? JSON.stringify({ sessionId: remoteSessionId }) : undefined;
     const options = { method: 'POST', keepalive: true };
+    const headers = {};
     if (body) {
-      options.headers = { 'Content-Type': 'application/json' };
+      headers['Content-Type'] = 'application/json';
       options.body = body;
     }
+    if (sessionToken) {
+      headers['x-localshare-session-token'] = sessionToken;
+    }
+    if (Object.keys(headers).length > 0) options.headers = headers;
     fetch(cancelUrl, options).catch((err) => {
       logger.warn('Failed to notify peer about cancellation:', err.message);
     });
@@ -193,9 +246,10 @@ export class SendController {
   async _sendNative(peer, files) {
     const sessionId = `tx-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
     const abortController = new AbortController();
-    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }} */
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string, sessionToken?: string }} */
     const activeTransfer = { abortController, isCancelled: false };
     this.activeTransfers.set(sessionId, activeTransfer);
+    this._rememberOutgoing(sessionId, peer, files);
 
     // Verify pinned certificate fingerprint if peer has advertised one
     if (peer.fingerprint) {
@@ -209,6 +263,7 @@ export class SendController {
           this.activeTransfers.delete(sessionId);
           this.events.emit(EngineEventType.TRANSFER_FAILED, {
             sessionId,
+            direction: 'send',
             errorMessage: err.message
           });
           throw err;
@@ -219,11 +274,21 @@ export class SendController {
     const descriptors = [];
     for (let idx = 0; idx < files.length; idx++) {
       const f = files[idx];
+      let fileSize = Number(f.size) || 0;
+      const sourceRef = f.path || f.uri || f.id || '';
+      if (fileSize <= 0 && sourceRef && NativeBridge.isAvailable() && typeof NativeBridge.getFileSize === 'function') {
+        try {
+          fileSize = await NativeBridge.getFileSize(sourceRef);
+          if (fileSize > 0) f.size = fileSize;
+        } catch (err) {
+          logger.warn(`Could not resolve size for ${f.name}:`, err.message);
+        }
+      }
       let sha256 = f.sha256 || '';
       // The native sender hashes while it sends, so only hash up front when it can't be used.
       const sendsNatively = NativeBridge.isAvailable() &&
         typeof NativeBridge.sendFileStream === 'function' &&
-        Boolean(f.path || f.uri || f.id);
+        Boolean(sourceRef);
       if (!sha256 && NativeBridge.isAvailable() && !sendsNatively) {
         try {
           sha256 = await computeFileSha256(f);
@@ -235,7 +300,7 @@ export class SendController {
       descriptors.push(new FileDescriptor({
         fileId: `f-${sessionId}-${idx}`,
         fileName: f.name,
-        fileSize: f.size || 0,
+        fileSize,
         mimeType: f.type || 'application/octet-stream',
         sha256
       }));
@@ -265,12 +330,11 @@ export class SendController {
 
       // 1. Handshake POST /v1/session
       // The token lets a PC that paired with this phone accept the files without a prompt.
-      const handshakeRes = await fetch(`${baseUrl}/v1/session`, {
+      const handshakeRes = await fetchWithTimeout(`${baseUrl}/v1/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
-        body: JSON.stringify(sessionReq.toJSON()),
-        signal: abortController.signal
-      });
+        body: JSON.stringify(sessionReq.toJSON())
+      }, 45000, abortController.signal);
 
       if (!handshakeRes.ok) {
         throw new Error(`Session handshake rejected by peer: HTTP ${handshakeRes.status}`);
@@ -282,7 +346,9 @@ export class SendController {
       }
 
       const resumeOffsets = sessionResp.resume || {};
+      const sessionToken = typeof sessionResp.sessionToken === 'string' ? sessionResp.sessionToken : '';
       activeTransfer.remoteSessionId = sessionId;
+      activeTransfer.sessionToken = sessionToken;
       activeTransfer.cancelUrl = `${baseUrl}/v1/cancel`;
       // Receivers that advertise `stream` take each file as one continuous upload.
       const useStream = sessionResp.stream === true;
@@ -303,7 +369,8 @@ export class SendController {
             desc.fileSize,
             resumeOffsets[desc.fileId] || 0,
             4 * 1024 * 1024,
-            useStream
+            useStream,
+            sessionToken
           );
         } else {
           await this._uploadFileChunks(
@@ -312,7 +379,8 @@ export class SendController {
             desc,
             sourceFile,
             resumeOffsets[desc.fileId] || 0,
-            abortController
+            abortController,
+            sessionToken
           );
         }
       }
@@ -326,20 +394,21 @@ export class SendController {
     } catch (err) {
       this.activeTransfers.delete(sessionId);
       if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
-        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId);
+        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId, activeTransfer.sessionToken);
       }
       if (abortController.signal.aborted) {
         throw new TransferCancelledError(sessionId);
       }
       this.events.emit(EngineEventType.TRANSFER_FAILED, {
         sessionId,
+        direction: 'send',
         errorMessage: err.message
       });
       throw err;
     }
   }
 
-  async _uploadFileChunks(baseUrl, sessionId, desc, sourceFile, startOffset, abortController) {
+  async _uploadFileChunks(baseUrl, sessionId, desc, sourceFile, startOffset, abortController, sessionToken = '') {
     const totalBytes = desc.fileSize;
     let offset = startOffset;
     const chunkSize = kDefaultChunkSize;
@@ -354,6 +423,7 @@ export class SendController {
       const end = Math.min(offset + chunkSize, totalBytes);
       const chunkBytes = end - offset;
       const headers = chunkHeaders(sessionId, desc, offset);
+      if (sessionToken) headers['x-localshare-session-token'] = sessionToken;
 
       const sourceUri = sourceFile.path || sourceFile.uri || sourceFile.id || '';
       if (NativeBridge.isAvailable() && sourceUri) {
@@ -362,16 +432,15 @@ export class SendController {
       } else {
         // Fallback (Jest unit/integration tests, non-Android): read bytes and fetch.
         const chunkPayload = /** @type {any} */ (await readFileChunk(sourceFile, offset, chunkBytes));
-        const putRes = await fetch(`${baseUrl}/v1/chunk`, {
+        const putRes = await fetchWithTimeout(`${baseUrl}/v1/chunk`, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(chunkBytes),
             ...headers
           },
-          body: chunkPayload,
-          signal: abortController.signal
-        });
+          body: chunkPayload
+        }, 60000, abortController.signal);
 
         if (!putRes.ok) {
           throw new Error(`Chunk upload failed at offset ${offset}: HTTP ${putRes.status}`);
@@ -410,12 +479,13 @@ export class SendController {
       lastChunk: true
     });
 
-    const commitRes = await fetch(`${baseUrl}/v1/file/commit`, {
+    const commitHeaders = { 'Content-Type': 'application/json' };
+    if (sessionToken) commitHeaders['x-localshare-session-token'] = sessionToken;
+    const commitRes = await fetchWithTimeout(`${baseUrl}/v1/file/commit`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(commitReq.toJSON()),
-      signal: abortController.signal
-    });
+      headers: commitHeaders,
+      body: JSON.stringify(commitReq.toJSON())
+    }, 120000, abortController.signal);
 
     if (!commitRes.ok) {
       throw new Error(`File commit failed: HTTP ${commitRes.status}`);
@@ -433,9 +503,10 @@ export class SendController {
   async _sendLocalSend(peer, files) {
     const sessionId = `ls-tx-${Date.now()}`;
     const abortController = new AbortController();
-    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string }} */
+    /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string, sessionToken?: string }} */
     const activeTransfer = { abortController, isCancelled: false };
     this.activeTransfers.set(sessionId, activeTransfer);
+    this._rememberOutgoing(sessionId, peer, files);
 
     const baseUrl = `http://${peer.address}:${peer.port || 53317}`;
     const filesMap = {};
@@ -462,7 +533,7 @@ export class SendController {
       });
 
       // 1. Prepare upload
-      const prepareRes = await fetch(`${baseUrl}/api/localsend/v2/prepare-upload`, {
+      const prepareRes = await fetchWithTimeout(`${baseUrl}/api/localsend/v2/prepare-upload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -472,13 +543,12 @@ export class SendController {
             deviceType: 'mobile',
             fingerprint: this.selfDevice.fingerprint,
             port: this.selfDevice.port,
-            protocol: 'https',
+            protocol: 'http',
             download: false
           },
           files: filesMap
-        }),
-        signal: abortController.signal
-      });
+        })
+      }, 45000, abortController.signal);
 
       if (!prepareRes.ok) {
         throw new Error(`LocalSend prepare-upload rejected: HTTP ${prepareRes.status}`);
@@ -493,25 +563,27 @@ export class SendController {
 
       // 2. Upload each file
       for (const [fileId, fileMeta] of Object.entries(filesMap)) {
-        const token = fileTokens[fileId];
-        const uploadUrl = `${baseUrl}/api/localsend/v2/upload?sessionId=${remoteSessionId}&fileId=${fileId}&token=${token}`;
+        const token = fileTokens[fileId] || '';
+        const uploadUrl = `${baseUrl}/api/localsend/v2/upload?sessionId=${encodeURIComponent(remoteSessionId)}&fileId=${encodeURIComponent(fileId)}&token=${encodeURIComponent(token)}`;
 
-        const sourceFile = files.find((f) => f.name === fileMeta.fileName) || files[0];
+        const fileIndex = Number(String(fileId).replace(/^ls-f-/, ''));
+        const sourceFile = Number.isInteger(fileIndex) && files[fileIndex]
+          ? files[fileIndex]
+          : (files.find((f) => f.name === fileMeta.fileName) || files[0]);
         const sourceUri = sourceFile.path || sourceFile.uri || sourceFile.id || '';
         if (NativeBridge.isAvailable() && sourceUri && typeof NativeBridge.uploadFilePost === 'function') {
           await NativeBridge.uploadFilePost(uploadUrl, sourceUri, fileMeta.size);
         } else {
           const bodyBytes = /** @type {any} */ (await readFileChunk(sourceFile, 0, fileMeta.size));
 
-          const uploadRes = await fetch(uploadUrl, {
+          const uploadRes = await fetchWithTimeout(uploadUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/octet-stream',
               'Content-Length': String(fileMeta.size)
             },
-            body: bodyBytes,
-            signal: abortController.signal
-          });
+            body: bodyBytes
+          }, 120000, abortController.signal);
 
           if (!uploadRes.ok) {
             throw new Error(`LocalSend upload failed for ${fileMeta.fileName}: HTTP ${uploadRes.status}`);
@@ -527,13 +599,14 @@ export class SendController {
     } catch (err) {
       this.activeTransfers.delete(sessionId);
       if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
-        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId);
+        this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId, activeTransfer.sessionToken);
       }
       if (abortController.signal.aborted) {
         throw new TransferCancelledError(sessionId);
       }
       this.events.emit(EngineEventType.TRANSFER_FAILED, {
         sessionId,
+        direction: 'send',
         errorMessage: err.message
       });
       throw err;

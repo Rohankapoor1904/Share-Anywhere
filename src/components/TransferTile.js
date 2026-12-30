@@ -171,7 +171,7 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
           >
             <Icon name="close" size={14} color={theme.colors.textSecondary} strokeWidth={2.2} />
           </TouchableOpacity>
-        ) : isFailed ? (
+        ) : isFailed && direction === 'send' && onRetry ? (
           <TouchableOpacity
             style={[styles.retryBtn, { backgroundColor: theme.colors.fill }]}
             onPress={() => onRetry && onRetry(sessionId)}

@@ -62,20 +62,25 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         }
     }
 
+    private val wifiLockSync = Any()
     private fun acquireWifiLock() {
-        if (activeTransferLockCount.incrementAndGet() == 1) {
-            try {
-                wifiLock?.let { if (!it.isHeld) it.acquire() }
-            } catch (_: Exception) {}
+        synchronized(wifiLockSync) {
+            if (activeTransferLockCount.incrementAndGet() == 1) {
+                try {
+                    wifiLock?.let { if (!it.isHeld) it.acquire() }
+                } catch (_: Exception) {}
+            }
         }
     }
 
     private fun releaseWifiLock() {
-        if (activeTransferLockCount.decrementAndGet() <= 0) {
-            activeTransferLockCount.set(0)
-            try {
-                wifiLock?.let { if (it.isHeld) it.release() }
-            } catch (_: Exception) {}
+        synchronized(wifiLockSync) {
+            if (activeTransferLockCount.decrementAndGet() <= 0) {
+                activeTransferLockCount.set(0)
+                try {
+                    wifiLock?.let { if (it.isHeld) it.release() }
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -107,8 +112,8 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
             .socketFactory(tunedSocketFactory)
             .connectionPool(connectionPool)
             .connectTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -131,7 +136,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 if (expectedFingerprint.isNullOrEmpty()) {
-                    return // No pin configured
+                    throw java.security.cert.CertificateException("No certificate pin configured")
                 }
 
                 val serverCert = chain?.firstOrNull()
@@ -161,8 +166,8 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { _, _ -> true } // Pinned by cert fingerprint, not DNS name
             .connectTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -170,6 +175,10 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
     @ReactMethod
     fun cancelSession(sessionId: String) {
         activeCancelFlags[sessionId]?.set(true)
+        val prefix = "$sessionId:"
+        for ((key, flag) in activeCancelFlags.entries) {
+            if (key.startsWith(prefix)) flag.set(true)
+        }
     }
 
     /**
@@ -189,17 +198,19 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         startOffset: Double,
         chunkSize: Int,
         useStream: Boolean,
+        sessionToken: String,
         promise: Promise
     ) {
         Thread {
+            val cancelKey = "$sessionId:$fileId"
             val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-            activeCancelFlags[sessionId] = cancelFlag
+            activeCancelFlags[cancelKey] = cancelFlag
             acquireWifiLock()
 
             try {
                 val client = getClient(null)
                 val total = totalBytes.toLong()
-                val actualChunkSize = if (chunkSize > 0) chunkSize else 4 * 1024 * 1024
+                val actualChunkSize = if (chunkSize > 0) chunkSize.coerceIn(64 * 1024, 16 * 1024 * 1024) else 4 * 1024 * 1024
                 val digest = MessageDigest.getInstance("SHA-256")
 
                 openSliceStream(fileUri).use { stream ->
@@ -210,6 +221,9 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                     if (resumeFrom > 0) {
                         val prefix = ByteArray(1024 * 1024)
                         while (offset < resumeFrom) {
+                            if (cancelFlag.get()) {
+                                throw java.util.concurrent.CancellationException("Transfer cancelled by user")
+                            }
                             val r = stream.read(prefix, 0, minOf(prefix.size.toLong(), resumeFrom - offset).toInt())
                             if (r == -1) break
                             digest.update(prefix, 0, r)
@@ -274,6 +288,9 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                             .addHeader("x-localshare-session-id", sessionId)
                             .addHeader("x-file-id", fileId)
                             .addHeader("x-offset", streamStart.toString())
+                            .apply {
+                                if (sessionToken.isNotEmpty()) addHeader("x-localshare-session-token", sessionToken)
+                            }
                             .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) {
@@ -306,6 +323,9 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                                 .addHeader("x-localshare-session-id", sessionId)
                                 .addHeader("x-file-id", fileId)
                                 .addHeader("x-offset", offset.toString())
+                                .apply {
+                                    if (sessionToken.isNotEmpty()) addHeader("x-localshare-session-token", sessionToken)
+                                }
                                 .build()
 
                             client.newCall(req).execute().use { resp ->
@@ -337,6 +357,9 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                     val commitReq = Request.Builder()
                         .url("$baseUrl/v1/file/commit")
                         .post(commitBody)
+                        .apply {
+                            if (sessionToken.isNotEmpty()) addHeader("x-localshare-session-token", sessionToken)
+                        }
                         .build()
 
                     client.newCall(commitReq).execute().use { commitResp ->
@@ -345,7 +368,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                             throw java.io.IOException("Commit failed with HTTP ${commitResp.code}: $respStr")
                         }
                         val commitJson = org.json.JSONObject(respStr)
-                        val verified = commitJson.optBoolean("verified", true)
+                        val verified = commitJson.optBoolean("verified", false)
 
                         val finishedMap = Arguments.createMap().apply {
                             putString("sessionId", sessionId)
@@ -363,15 +386,17 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                     }
                 }
             } catch (e: Exception) {
-                val failMap = Arguments.createMap().apply {
-                    putString("sessionId", sessionId)
-                    putString("fileId", fileId)
-                    putString("error", e.localizedMessage ?: "Upload failed")
+                if (!cancelFlag.get()) {
+                    val failMap = Arguments.createMap().apply {
+                        putString("sessionId", sessionId)
+                        putString("fileId", fileId)
+                        putString("error", e.localizedMessage ?: "Upload failed")
+                    }
+                    sendEvent("SendFailed", failMap)
                 }
-                sendEvent("SendFailed", failMap)
                 promise.reject("ERR_STREAM_FAILED", e.localizedMessage, e)
             } finally {
-                activeCancelFlags.remove(sessionId)
+                activeCancelFlags.remove(cancelKey)
                 releaseWifiLock()
             }
         }.start()
@@ -464,6 +489,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         promise: Promise
     ) {
         Thread {
+            acquireWifiLock()
             try {
                 val expectedFingerprint = if (headers.hasKey("x-expected-fingerprint")) {
                     headers.getString("x-expected-fingerprint")
@@ -474,13 +500,18 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                 val reqBuilder = Request.Builder().url(url).put(body)
 
                 if (headers.hasKey("x-localshare-session-id")) {
-                    reqBuilder.addHeader("x-localshare-session-id", headers.getString("x-localshare-session-id")!!)
+                    headers.getString("x-localshare-session-id")?.let { reqBuilder.addHeader("x-localshare-session-id", it) }
                 }
                 if (headers.hasKey("x-file-id")) {
-                    reqBuilder.addHeader("x-file-id", headers.getString("x-file-id")!!)
+                    headers.getString("x-file-id")?.let { reqBuilder.addHeader("x-file-id", it) }
                 }
                 if (headers.hasKey("x-offset")) {
-                    reqBuilder.addHeader("x-offset", headers.getString("x-offset")!!)
+                    headers.getString("x-offset")?.let { reqBuilder.addHeader("x-offset", it) }
+                }
+                if (headers.hasKey("x-localshare-session-token")) {
+                    headers.getString("x-localshare-session-token")?.let {
+                        if (it.isNotEmpty()) reqBuilder.addHeader("x-localshare-session-token", it)
+                    }
                 }
 
                 client.newCall(reqBuilder.build()).execute().use { response ->
@@ -493,6 +524,8 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                 }
             } catch (e: Exception) {
                 promise.reject("ERR_UPLOAD_CHUNK_URI", e.localizedMessage, e)
+            } finally {
+                releaseWifiLock()
             }
         }.start()
     }
@@ -543,17 +576,41 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
      * Stream a remote /v1/fs/download file directly into Downloads/LocalShare/<fileName>.
      * Real bytes are written to disk; nothing is buffered in the JS layer.
      */
+    private fun uniqueDownloadFile(dir: File, cleanName: String): File {
+        val initial = File(dir, cleanName)
+        if (!initial.exists()) return initial
+        val dot = cleanName.lastIndexOf('.')
+        val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+        val ext = if (dot > 0) cleanName.substring(dot) else ""
+        var counter = 2
+        var candidate = File(dir, "$stem ($counter)$ext")
+        while (candidate.exists()) {
+            counter += 1
+            candidate = File(dir, "$stem ($counter)$ext")
+        }
+        return candidate
+    }
+
     @ReactMethod
     fun downloadUrlToFile(url: String, fileName: String, promise: Promise) {
         Thread {
             acquireWifiLock()
+            var partFile: File? = null
             try {
                 val dir = File(
                     android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
                     "LocalShare"
                 )
                 if (!dir.exists()) dir.mkdirs()
-                val destFile = File(dir, fileName)
+                val baseName = File(fileName).name.trim().replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+                val safeName = if (baseName.isEmpty() || baseName == "." || baseName == "..") "received_file" else baseName
+                val destFile = uniqueDownloadFile(dir, safeName)
+                if (!destFile.canonicalFile.path.startsWith(dir.canonicalFile.path + File.separator)) {
+                    promise.reject("ERR_INVALID_FILENAME", "Invalid destination file name")
+                    return@Thread
+                }
+                val tempPart = File(dir, "${destFile.name}.${System.nanoTime()}.localshare.part")
+                partFile = tempPart
 
                 val client = getClient(null)
                 val request = Request.Builder().url(url).get().build()
@@ -568,23 +625,47 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
                             promise.reject("ERR_DOWNLOAD_EMPTY", "Empty response body")
                             return@use
                         }
+                    val expectedLength = body.contentLength()
+                    var downloaded = 0L
                     body.byteStream().use { input ->
-                        BufferedOutputStream(destFile.outputStream(), 512 * 1024).use { output ->
+                        BufferedOutputStream(tempPart.outputStream(), 512 * 1024).use { output ->
                             val buf = ByteArray(256 * 1024)
                             while (true) {
                                 val r = input.read(buf)
                                 if (r == -1) break
                                 output.write(buf, 0, r)
+                                downloaded += r
                             }
                             output.flush()
                         }
                     }
+                    if (expectedLength > 0L && downloaded != expectedLength) {
+                        tempPart.delete()
+                        promise.reject("ERR_DOWNLOAD_TRUNCATED", "Download truncated ($downloaded/$expectedLength bytes)")
+                        return@use
+                    }
+                    val finalDest = uniqueDownloadFile(dir, safeName)
+                    if (!tempPart.renameTo(finalDest)) {
+                        tempPart.delete()
+                        promise.reject("ERR_DOWNLOAD_RENAME", "Could not finalize downloaded file")
+                        return@use
+                    }
+                    partFile = null
+                    try {
+                        android.media.MediaScannerConnection.scanFile(
+                            reactApplicationContext,
+                            arrayOf(finalDest.absolutePath),
+                            null,
+                            null
+                        )
+                    } catch (_: Exception) {}
                     val result = Arguments.createMap()
-                    result.putString("savedPath", destFile.absolutePath)
-                    result.putDouble("size", destFile.length().toDouble())
+                    result.putString("savedPath", finalDest.absolutePath)
+                    result.putDouble("size", finalDest.length().toDouble())
                     promise.resolve(result)
                 }
             } catch (e: Exception) {
+                partFile?.let { if (it.exists()) it.delete() }
                 promise.reject("ERR_DOWNLOAD_URL", e.localizedMessage, e)
             } finally {
                 releaseWifiLock()
@@ -617,14 +698,24 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
 
         override fun writeTo(sink: BufferedSink) {
             openSliceStream(fileUri).use { stream ->
-                var toSkip = offset
-                while (toSkip > 0) {
-                    val skipped = stream.skip(toSkip)
-                    if (skipped <= 0) break
-                    toSkip -= skipped
+                if (stream is FileInputStream && offset > 0) {
+                    stream.channel.position(offset)
+                } else {
+                    var toSkip = offset
+                    val skipDiscard = ByteArray(16 * 1024)
+                    while (toSkip > 0) {
+                        val skipped = stream.skip(toSkip)
+                        if (skipped > 0) {
+                            toSkip -= skipped
+                        } else {
+                            val drained = stream.read(skipDiscard, 0, minOf(skipDiscard.size.toLong(), toSkip).toInt())
+                            if (drained == -1) break
+                            toSkip -= drained
+                        }
+                    }
                 }
 
-                val buffer = ByteArray(64 * 1024)
+                val buffer = ByteArray(256 * 1024)
                 var remaining = length
                 while (remaining > 0) {
                     val read = stream.read(buffer, 0, minOf(buffer.size, remaining))

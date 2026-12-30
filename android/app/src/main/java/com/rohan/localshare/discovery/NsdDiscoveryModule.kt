@@ -10,10 +10,16 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Native Android NsdManager integration for mDNS/DNS-SD local network discovery.
@@ -24,14 +30,24 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
     private val nsdManager: NsdManager =
         reactContext.getSystemService(Context.NSD_SERVICE) as NsdManager
 
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var registeredServiceName: String? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile private var registrationListener: NsdManager.RegistrationListener? = null
+    @Volatile private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile private var registeredServiceName: String? = null
+    @Volatile private var multicastLock: WifiManager.MulticastLock? = null
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val queuedServiceNames: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+    private val serviceNameToDeviceId = ConcurrentHashMap<String, String>()
     private val isResolving = AtomicBoolean(false)
+    private val discoveryGeneration = AtomicInteger(0)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun getName(): String = "NsdDiscoveryModule"
+
+    override fun invalidate() {
+        unregisterExistingRegistration()
+        stopExistingDiscovery()
+        super.invalidate()
+    }
 
     @ReactMethod
     fun registerService(port: Int, txtRecords: ReadableMap, promise: Promise) {
@@ -130,7 +146,8 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                     if (serviceInfo.serviceType.contains("_localshare._tcp") &&
-                        serviceInfo.serviceName != registeredServiceName
+                        serviceInfo.serviceName != registeredServiceName &&
+                        queuedServiceNames.add(serviceInfo.serviceName)
                     ) {
                         resolveQueue.offer(serviceInfo)
                         processNextResolve()
@@ -138,9 +155,10 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    val params = Arguments.createMap()
-                    params.putString("serviceName", serviceInfo.serviceName)
-                    sendEvent("PeerLost", serviceInfo.serviceName)
+                    queuedServiceNames.remove(serviceInfo.serviceName)
+                    val resolvedId = serviceNameToDeviceId.remove(serviceInfo.serviceName)
+                        ?: serviceInfo.serviceName.removePrefix("LocalShare-")
+                    sendEvent("PeerLost", resolvedId)
                 }
 
                 override fun onDiscoveryStopped(serviceType: String) {
@@ -153,7 +171,7 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 }
 
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                    stopExistingDiscovery()
+                    discoveryListener = null
                 }
             }
 
@@ -198,11 +216,29 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
             multicastLock = null
         }
 
+        discoveryGeneration.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
         resolveQueue.clear()
+        queuedServiceNames.clear()
         isResolving.set(false)
     }
 
+    private fun pickRoutableAddress(resolvedInfo: NsdServiceInfo): String? {
+        val candidates: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            resolvedInfo.hostAddresses
+        } else {
+            @Suppress("DEPRECATION")
+            listOfNotNull(resolvedInfo.host)
+        }
+        val usable = candidates.filter {
+            !it.isLoopbackAddress && !it.isAnyLocalAddress && !it.isLinkLocalAddress
+        }
+        val preferred = usable.firstOrNull { it is Inet4Address } ?: usable.firstOrNull()
+        return preferred?.hostAddress?.substringBefore('%')
+    }
+
     private fun processNextResolve() {
+        val generation = discoveryGeneration.get()
         if (!isResolving.compareAndSet(false, true)) {
             return
         }
@@ -212,19 +248,33 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
             isResolving.set(false)
             return
         }
+        queuedServiceNames.remove(nextService.serviceName)
 
-        try {
-            nsdManager.resolveService(nextService, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+        val completed = AtomicBoolean(false)
+        val finishResolve = {
+            if (completed.compareAndSet(false, true)) {
+                if (discoveryGeneration.get() == generation) {
                     isResolving.set(false)
                     processNextResolve()
                 }
+            }
+        }
+        val timeoutRunnable = Runnable { finishResolve() }
+        mainHandler.postDelayed(timeoutRunnable, 5000L)
+
+        try {
+            @Suppress("DEPRECATION")
+            nsdManager.resolveService(nextService, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    finishResolve()
+                }
 
                 override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
                     try {
-                        val host: InetAddress? = resolvedInfo.host
-                        val hostAddress = host?.hostAddress
-                        if (hostAddress != null) {
+                        val hostAddress = pickRoutableAddress(resolvedInfo)
+                        if (hostAddress != null && discoveryGeneration.get() == generation) {
                             val port = resolvedInfo.port
                             val attrs = resolvedInfo.attributes
                             val deviceId = attrs["deviceId"]?.let { String(it, Charsets.UTF_8) }
@@ -233,6 +283,8 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                                 ?: resolvedInfo.serviceName
                             val fingerprint = attrs["fingerprint"]?.let { String(it, Charsets.UTF_8) } ?: ""
                             val platform = attrs["platform"]?.let { String(it, Charsets.UTF_8) } ?: "android"
+
+                            serviceNameToDeviceId[resolvedInfo.serviceName] = deviceId
 
                             val params = Arguments.createMap().apply {
                                 putString("deviceId", deviceId)
@@ -246,14 +298,13 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                             sendEvent("PeerFound", params)
                         }
                     } finally {
-                        isResolving.set(false)
-                        processNextResolve()
+                        finishResolve()
                     }
                 }
             })
         } catch (e: Exception) {
-            isResolving.set(false)
-            processNextResolve()
+            mainHandler.removeCallbacks(timeoutRunnable)
+            finishResolve()
         }
     }
 

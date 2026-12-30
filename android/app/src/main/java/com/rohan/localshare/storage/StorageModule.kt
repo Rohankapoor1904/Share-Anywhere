@@ -32,10 +32,15 @@ import java.util.concurrent.TimeUnit
  */
 class StorageModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
-    private var lastWrittenHash: String = ""
+    @Volatile private var lastWrittenHash: String = ""
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     override fun getName(): String = "StorageModule"
+
+    override fun invalidate() {
+        stopClipboardMonitoring(null)
+        super.invalidate()
+    }
 
     private fun sha256(text: String): String {
         val md = MessageDigest.getInstance("SHA-256")
@@ -399,7 +404,7 @@ class StorageModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
                     for (file in files) {
                         if (file.isFile && !file.name.endsWith(".localshare.part") && seenNames.add(file.name)) {
                             val map = Arguments.createMap().apply {
-                                putString("id", "file-${file.name.hashCode()}")
+                                putString("id", "file-${file.absolutePath}")
                                 putString("name", file.name)
                                 putString("path", file.absolutePath)
                                 putDouble("size", file.length().toDouble())
@@ -437,6 +442,40 @@ class StorageModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
             promise.resolve(backId ?: ids.firstOrNull())
         } catch (e: Exception) {
             promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
+    fun getFileSize(fileUri: String, promise: Promise) {
+        try {
+            val size = if (fileUri.startsWith("content://")) {
+                val uri = Uri.parse(fileUri)
+                var resolved = -1L
+                reactApplicationContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    resolved = afd.length
+                }
+                if (resolved < 0L) {
+                    reactApplicationContext.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                            if (idx >= 0 && !cursor.isNull(idx)) resolved = cursor.getLong(idx)
+                        }
+                    }
+                }
+                maxOf(0L, resolved)
+            } else {
+                val clean = if (fileUri.startsWith("file://")) Uri.decode(fileUri.removePrefix("file://")) else fileUri
+                File(clean).let { if (it.exists() && it.isFile) it.length() else 0L }
+            }
+            promise.resolve(size.toDouble())
+        } catch (e: Exception) {
+            promise.resolve(0.0)
         }
     }
 

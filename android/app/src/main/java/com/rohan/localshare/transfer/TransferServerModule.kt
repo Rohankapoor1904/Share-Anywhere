@@ -38,7 +38,11 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.security.SecureRandom
+import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import android.content.Intent
@@ -64,13 +68,21 @@ class TransferServerModule(
 ) : ReactContextBaseJavaModule(reactContext) {
 
     private var serverSocket: ServerSocket? = null
-    private var isRunning = false
-    private val threadPool = Executors.newFixedThreadPool(8)
+    @Volatile private var isRunning = false
+    private var acceptThread: Thread? = null
+    private var sessionPruneExecutor: ScheduledExecutorService? = null
+    private val threadPool = Executors.newFixedThreadPool(16)
     private val receivedDir: File
     private val chunkEngine: ChunkEngine
     private val activeSessions = ConcurrentHashMap<String, JSONObject>()
+    private val sessionTimestamps = ConcurrentHashMap<String, Long>()
     private val pendingApprovals = ConcurrentHashMap<String, CountDownLatch>()
     private val approvalResults = ConcurrentHashMap<String, Boolean>()
+    private val pairedTokenHashes: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    private val secureRandom = SecureRandom()
+    private val countsCacheLock = Any()
+    private var cachedCountsJson: JSONObject? = null
+    private var cachedCountsAtMs: Long = 0L
     private var selfDeviceId: String = "android-device"
     private var selfDisplayName: String = "Android Phone"
     private var selfPlatform: String = "android"
@@ -82,19 +94,28 @@ class TransferServerModule(
         val startTime: Long,
         var transferredBytes: Long = 0L,
         var lastEmittedTime: Long = 0L,
-        var lastEmittedBytes: Long = 0L
+        var lastEmittedBytes: Long = 0L,
+        val remainingFileIds: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
     )
 
     private val sessionMetricsMap = ConcurrentHashMap<String, SessionMetrics>()
     /** Sessions the user approved; only these may write file data. */
     private val acceptedSessions: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+    /** Per-session random secret required on /v1/stream, /v1/chunk, /v1/file/commit, /v1/cancel. */
+    private val sessionTokens = ConcurrentHashMap<String, String>()
     /** "sessionId:fileId" -> (sha256 hex, byte count) computed while a file streamed in. */
     private val streamDigests = ConcurrentHashMap<String, Pair<String, Long>>()
     private val safeIdPattern = Regex("^[A-Za-z0-9._-]{1,128}$")
-    private var lastClipboardHash: String = ""
+    @Volatile private var lastClipboardHash: String = ""
+    private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet<Socket>()
     private var connectedPeer: JSONObject? = null
-    private val thumbnailCache = LruCache<String, ByteArray>(10 * 1024 * 1024)
+    private val thumbnailCache = object : LruCache<String, ByteArray>(10 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+    private val inFlightSessions = ConcurrentHashMap<String, AtomicInteger>()
+    private val connectionKeepAlive = ThreadLocal.withInitial { false }
     private val activeTransferLockCount = AtomicInteger(0)
+    private val wifiLockSync = Any()
     private val wifiLock: WifiManager.WifiLock? by lazy {
         try {
             val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -113,25 +134,147 @@ class TransferServerModule(
     }
 
     private fun acquireWifiLock() {
-        if (activeTransferLockCount.incrementAndGet() == 1) {
-            try {
-                wifiLock?.let { if (!it.isHeld) it.acquire() }
-            } catch (_: Exception) {}
+        synchronized(wifiLockSync) {
+            if (activeTransferLockCount.incrementAndGet() == 1) {
+                try {
+                    wifiLock?.let { if (!it.isHeld) it.acquire() }
+                } catch (_: Exception) {}
+            }
         }
     }
 
     private fun releaseWifiLock() {
-        if (activeTransferLockCount.decrementAndGet() <= 0) {
-            activeTransferLockCount.set(0)
-            try {
-                wifiLock?.let { if (it.isHeld) it.release() }
-            } catch (_: Exception) {}
+        synchronized(wifiLockSync) {
+            if (activeTransferLockCount.decrementAndGet() <= 0) {
+                activeTransferLockCount.set(0)
+                try {
+                    wifiLock?.let { if (it.isHeld) it.release() }
+                } catch (_: Exception) {}
+            }
         }
+    }
+
+    private fun enterSessionWork(sessionId: String) {
+        inFlightSessions.computeIfAbsent(sessionId) { AtomicInteger(0) }.incrementAndGet()
+        sessionTimestamps[sessionId] = System.currentTimeMillis()
+    }
+
+    private fun leaveSessionWork(sessionId: String) {
+        sessionTimestamps[sessionId] = System.currentTimeMillis()
+        inFlightSessions[sessionId]?.let { count ->
+            if (count.decrementAndGet() <= 0) {
+                inFlightSessions.remove(sessionId, count)
+            }
+        }
+    }
+
+    private fun connHeader(keepAlive: Boolean = connectionKeepAlive.get() == true): String {
+        return if (keepAlive) "keep-alive" else "close"
     }
 
     init {
         receivedDir = resolveReceivedDir(reactContext)
         chunkEngine = ChunkEngine(receivedDir)
+        loadPersistedTokens()
+    }
+
+    private fun tokenPrefs() = reactApplicationContext.getSharedPreferences("localshare_paired_tokens", Context.MODE_PRIVATE)
+
+    private fun loadPersistedTokens() {
+        try {
+            val raw = tokenPrefs().getString("hashes_json", null) ?: return
+            val arr = JSONArray(raw)
+            synchronized(pairedTokenHashes) {
+                pairedTokenHashes.clear()
+                for (i in 0 until arr.length()) {
+                    val h = arr.optString(i)
+                    if (h.length == 64) pairedTokenHashes.add(h)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun persistTokens() {
+        try {
+            val arr = JSONArray()
+            synchronized(pairedTokenHashes) { pairedTokenHashes.forEach { arr.put(it) } }
+            tokenPrefs().edit().putString("hashes_json", arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun issueAccessToken(): String {
+        val raw = ByteArray(24)
+        secureRandom.nextBytes(raw)
+        val token = raw.joinToString("") { "%02x".format(it) }
+        val hash = TransferSecurityHelper.sha256Hex(token)
+        synchronized(pairedTokenHashes) {
+            pairedTokenHashes.remove(hash)
+            pairedTokenHashes.add(0, hash)
+            while (pairedTokenHashes.size > 20) pairedTokenHashes.removeAt(pairedTokenHashes.size - 1)
+        }
+        persistTokens()
+        return token
+    }
+
+    private fun hasValidAccessToken(headers: Map<String, String>, queryToken: String?): Boolean {
+        val token = TransferSecurityHelper.extractToken(headers, queryToken)
+        if (token.isEmpty()) return false
+        val incomingHash = TransferSecurityHelper.sha256Hex(token)
+        synchronized(pairedTokenHashes) {
+            return pairedTokenHashes.any { stored -> TransferSecurityHelper.constantTimeEquals(stored, incomingHash) }
+        }
+    }
+
+    private fun invalidateCategoryCountsCache() {
+        synchronized(countsCacheLock) {
+            cachedCountsJson = null
+            cachedCountsAtMs = 0L
+        }
+    }
+
+    private fun issueSessionToken(sessionId: String): String {
+        val raw = ByteArray(24)
+        secureRandom.nextBytes(raw)
+        val token = raw.joinToString("") { "%02x".format(it) }
+        sessionTokens[sessionId] = token
+        return token
+    }
+
+    private fun hasValidSessionToken(sessionId: String, headers: Map<String, String>): Boolean {
+        val expected = sessionTokens[sessionId] ?: return false
+        val provided = headers["x-localshare-session-token"].orEmpty()
+        return provided.isNotEmpty() && TransferSecurityHelper.constantTimeEquals(expected, provided)
+    }
+
+    private fun cleanupSessionResources(sessionId: String, removeParts: Boolean) {
+        val sessionJson = activeSessions.remove(sessionId)
+        acceptedSessions.remove(sessionId)
+        sessionTokens.remove(sessionId)
+        sessionMetricsMap.remove(sessionId)
+        sessionTimestamps.remove(sessionId)
+        approvalResults.remove(sessionId)
+        pendingApprovals.remove(sessionId)?.countDown()
+        if (removeParts && sessionJson != null) {
+            val filesArr = sessionJson.optJSONArray("files")
+            if (filesArr != null) {
+                for (i in 0 until filesArr.length()) {
+                    val fid = filesArr.optJSONObject(i)?.optString("fileId").orEmpty()
+                    if (safeIdPattern.matches(fid)) {
+                        streamDigests.remove("$sessionId:$fid")
+                        val part = File(receivedDir, "$fid.localshare.part")
+                        if (part.exists()) part.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pruneExpiredSessions() {
+        val cutoff = System.currentTimeMillis() - TransferSecurityHelper.SESSION_TTL_MS
+        val expired = sessionTimestamps.entries
+            .filter { it.value < cutoff && (inFlightSessions[it.key]?.get() ?: 0) <= 0 }
+            .map { it.key }
+        expired.forEach { cleanupSessionResources(it, removeParts = true) }
     }
 
     override fun getName(): String = "TransferServerModule"
@@ -163,45 +306,81 @@ class TransferServerModule(
 
     @ReactMethod
     fun startServer(port: Int, promise: Promise? = null) {
-        if (isRunning) {
-            promise?.resolve(port)
+        val existing = serverSocket
+        if (isRunning && existing != null && !existing.isClosed && existing.isBound) {
+            promise?.resolve(existing.localPort)
             return
         }
+        isRunning = false
+        try {
+            existing?.close()
+        } catch (_: Exception) {}
 
         try {
-            // Configure SO_RCVBUF before bind() so the kernel advertises a large RFC 1323 TCP window.
-            serverSocket = ServerSocket().apply {
-                reuseAddress = true
-                receiveBufferSize = 1024 * 1024
-                bind(InetSocketAddress(port))
-            }
+            // Configure SO_RCVBUF before bind() when supported so the kernel advertises a large TCP window.
+            val sock = ServerSocket()
+            sock.reuseAddress = true
+            try {
+                sock.receiveBufferSize = 1024 * 1024
+            } catch (_: Exception) {}
+            sock.bind(InetSocketAddress(port))
+            serverSocket = sock
+            val boundPort = sock.localPort
             isRunning = true
 
-            threadPool.execute {
-                while (isRunning) {
-                    try {
-                        val clientSocket = serverSocket?.accept() ?: break
-                        threadPool.execute {
-                            handleClient(clientSocket)
+            acceptThread = Thread({
+                try {
+                    while (isRunning) {
+                        try {
+                            val clientSocket = serverSocket?.accept() ?: break
+                            activeSockets.add(clientSocket)
+                            threadPool.execute {
+                                try {
+                                    handleClient(clientSocket)
+                                } finally {
+                                    activeSockets.remove(clientSocket)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            if (!isRunning || serverSocket?.isClosed != false) break
                         }
-                    } catch (e: Exception) {
-                        if (!isRunning) break
+                    }
+                } finally {
+                    if (serverSocket === sock) {
+                        isRunning = false
                     }
                 }
+            }, "LocalShare-Accept").apply {
+                isDaemon = true
+                start()
+            }
+            sessionPruneExecutor?.shutdownNow()
+            sessionPruneExecutor = Executors.newSingleThreadScheduledExecutor().also { exec ->
+                exec.scheduleAtFixedRate({ pruneExpiredSessions() }, 60, 60, TimeUnit.SECONDS)
             }
 
-            promise?.resolve(port)
+            promise?.resolve(boundPort)
         } catch (e: Exception) {
-            promise?.reject("ERR_SERVER_START_FAILED", e.localizedMessage, e)
+            isRunning = false
+            promise?.reject("ERR_SERVER_START_FAILED", e.localizedMessage ?: e.toString(), e)
         }
     }
 
     @ReactMethod
     fun stopServer(promise: Promise? = null) {
         isRunning = false
+        sessionPruneExecutor?.shutdownNow()
+        sessionPruneExecutor = null
         try {
             serverSocket?.close()
             serverSocket = null
+            for (sock in activeSockets.toList()) {
+                try {
+                    sock.close()
+                } catch (_: Exception) {}
+            }
+            activeSockets.clear()
+            acceptThread = null
             promise?.resolve(true)
         } catch (e: Exception) {
             promise?.reject("ERR_SERVER_STOP_FAILED", e.localizedMessage, e)
@@ -220,6 +399,19 @@ class TransferServerModule(
     }
 
     /**
+     * Mint a local access token handed to a peer during outbound /v1/live/connect
+     * so both devices can authenticate callbacks (ping, clipboard, telemetry, files).
+     */
+    @ReactMethod
+    fun issueLocalAccessToken(promise: Promise) {
+        try {
+            promise.resolve(issueAccessToken())
+        } catch (e: Exception) {
+            promise.reject("ERR_ISSUE_TOKEN", e.localizedMessage, e)
+        }
+    }
+
+    /**
      * The default root directory exposed to a remote explorer.
      * Prefers the shared external storage root when readable, else Downloads, else app files.
      */
@@ -235,8 +427,7 @@ class TransferServerModule(
      * Resolve a client path against the browse root, defaulting to the root.
      */
     private fun resolveFsPath(requested: String?): File {
-        val root = browseRoot()
-        return if (requested.isNullOrEmpty()) root else File(requested)
+        return TransferSecurityHelper.resolveConfinedPath(browseRoot(), requested)
     }
 
     private fun mimeTypeFor(file: File): String {
@@ -253,7 +444,7 @@ class TransferServerModule(
         } else {
             destination.parentFile?.mkdirs()
             FileInputStream(source).use { input ->
-                destination.outputStream().use { output -> input.copyTo(output) }
+                destination.outputStream().use { output -> input.copyTo(output, bufferSize = 256 * 1024) }
             }
         }
     }
@@ -305,28 +496,35 @@ class TransferServerModule(
     }
 
     private fun copyFsEntry(body: JSONObject): String {
-        val source = File(body.optString("sourcePath"))
+        val root = browseRoot()
+        val rawSource = body.optString("sourcePath")
+        if (rawSource.isEmpty()) throw IllegalArgumentException("Source path required")
+        val source = TransferSecurityHelper.resolveConfinedPath(root, rawSource)
         if (!source.exists()) throw IllegalArgumentException("Source does not exist")
         val requestedDest = body.optString("destinationPath", "")
-        val destination = if (requestedDest.isEmpty() || File(requestedDest).absolutePath == source.absolutePath) {
+        val destination = if (requestedDest.isEmpty() || File(requestedDest).canonicalPath == source.canonicalPath) {
             val dot = source.name.lastIndexOf('.')
             val base = if (dot > 0) source.name.substring(0, dot) else source.name
             val ext = if (dot > 0) source.name.substring(dot) else ""
             uniqueFile(File(source.parentFile, "$base (Copy)$ext"))
         } else {
-            uniqueFile(File(requestedDest))
+            uniqueFile(TransferSecurityHelper.resolveConfinedPath(root, requestedDest))
         }
         copyRecursive(source, destination)
+        invalidateCategoryCountsCache()
         return destination.absolutePath
     }
 
     private fun deleteFsEntry(body: JSONObject): String {
-        val target = File(body.optString("path"))
+        val root = browseRoot()
+        val rawPath = body.optString("path")
+        if (rawPath.isEmpty()) throw IllegalArgumentException("Path required")
+        val target = TransferSecurityHelper.resolveConfinedPath(root, rawPath)
+        if (TransferSecurityHelper.isRootItself(root, target)) throw SecurityException("Cannot delete browse root")
         if (!target.exists()) throw IllegalArgumentException("Path does not exist")
         val deleted = target.absolutePath
-        if (!target.deleteRecursively()) {
-            throw IllegalStateException("Failed to delete $deleted")
-        }
+        if (!target.deleteRecursively()) throw IllegalStateException("Failed to delete $deleted")
+        invalidateCategoryCountsCache()
         return deleted
     }
 
@@ -337,17 +535,26 @@ class TransferServerModule(
         val total = target.length()
         val mime = mimeTypeFor(target)
 
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-            val spec = rangeHeader.removePrefix("bytes=")
+        if (rangeHeader != null && rangeHeader.trim().startsWith("bytes=", ignoreCase = true)) {
+            val spec = rangeHeader.trim().substring(6).substringBefore(',').trim()
             val dash = spec.indexOf('-')
-            val startPart = if (dash >= 0) spec.substring(0, dash) else spec
-            val endPart = if (dash >= 0) spec.substring(dash + 1) else ""
-            var start = startPart.toLongOrNull() ?: 0L
-            var end = endPart.toLongOrNull() ?: (total - 1)
+            val startPart = if (dash >= 0) spec.substring(0, dash).trim() else spec
+            val endPart = if (dash >= 0) spec.substring(dash + 1).trim() else ""
+            var start: Long
+            var end: Long
+            if (startPart.isEmpty() && endPart.isNotEmpty()) {
+                // RFC 9110 suffix-byte-range: last N bytes.
+                val suffix = endPart.toLongOrNull() ?: 0L
+                start = maxOf(0L, total - suffix)
+                end = total - 1
+            } else {
+                start = startPart.toLongOrNull() ?: 0L
+                end = endPart.toLongOrNull() ?: (total - 1)
+            }
             if (start < 0) start = 0
             if (end >= total) end = total - 1
             if (start > end) {
-                output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nConnection: close\r\n\r\n".toByteArray())
+                output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nContent-Length: 0\r\nConnection: ${connHeader()}\r\n\r\n".toByteArray())
                 output.flush()
                 return
             }
@@ -357,23 +564,25 @@ class TransferServerModule(
                     "Content-Length: $length\r\n" +
                     "Content-Range: bytes $start-$end/$total\r\n" +
                     "Accept-Ranges: bytes\r\n" +
-                    "Access-Control-Allow-Origin: *\r\n" +
-                    "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n" +
-                    "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
-                    "Connection: close\r\n\r\n"
+                    "Connection: ${connHeader()}\r\n\r\n"
             output.write(header.toByteArray(Charsets.UTF_8))
-            FileInputStream(target).use { fis ->
-                fis.channel.position(start)
-                val buffer = ByteArray(64 * 1024)
-                var remaining = length
-                while (remaining > 0) {
-                    val read = fis.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    if (read == -1) break
-                    output.write(buffer, 0, read)
-                    remaining -= read
+            acquireWifiLock()
+            try {
+                FileInputStream(target).use { fis ->
+                    fis.channel.position(start)
+                    val buffer = ByteArray(256 * 1024)
+                    var remaining = length
+                    while (remaining > 0) {
+                        val read = fis.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        remaining -= read
+                    }
                 }
+                output.flush()
+            } finally {
+                releaseWifiLock()
             }
-            output.flush()
             return
         }
 
@@ -381,10 +590,7 @@ class TransferServerModule(
                 "Content-Type: $mime\r\n" +
                 "Content-Length: $total\r\n" +
                 "Accept-Ranges: bytes\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
-                "Connection: close\r\n\r\n"
+                "Connection: ${connHeader()}\r\n\r\n"
         output.write(header.toByteArray(Charsets.UTF_8))
         acquireWifiLock()
         try {
@@ -402,23 +608,29 @@ class TransferServerModule(
         }
     }
 
-    private fun serveThumbnail(output: OutputStream, filePath: String) {
+    private fun serveThumbnail(output: OutputStream, requestedPath: String) {
         try {
-            val cached = thumbnailCache.get(filePath)
+            val target = try {
+                TransferSecurityHelper.resolveConfinedPath(browseRoot(), requestedPath)
+            } catch (_: SecurityException) {
+                sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
+                return
+            }
+            val filePath = target.absolutePath
+            val cacheKey = "$filePath:${target.lastModified()}"
+            val cached = thumbnailCache.get(cacheKey)
             if (cached != null) {
                 val header = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: image/jpeg\r\n" +
                         "Content-Length: ${cached.size}\r\n" +
                         "Cache-Control: public, max-age=300\r\n" +
-                        "Access-Control-Allow-Origin: *\r\n" +
-                        "Connection: close\r\n\r\n"
+                        "Connection: ${connHeader()}\r\n\r\n"
                 output.write(header.toByteArray(Charsets.UTF_8))
                 output.write(cached)
                 output.flush()
                 return
             }
 
-            val target = File(filePath)
             if (!target.exists() || !target.isFile) {
                 sendJsonResponse(output, 404, JSONObject().put("error", "File not found"))
                 return
@@ -455,13 +667,12 @@ class TransferServerModule(
             }
 
             if (bytes != null) {
-                thumbnailCache.put(filePath, bytes)
+                thumbnailCache.put(cacheKey, bytes)
                 val header = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: image/jpeg\r\n" +
                         "Content-Length: ${bytes.size}\r\n" +
                         "Cache-Control: public, max-age=300\r\n" +
-                        "Access-Control-Allow-Origin: *\r\n" +
-                        "Connection: close\r\n\r\n"
+                        "Connection: ${connHeader()}\r\n\r\n"
                 output.write(header.toByteArray(Charsets.UTF_8))
                 output.write(bytes)
                 output.flush()
@@ -534,6 +745,7 @@ class TransferServerModule(
                 "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
             )?.use { cursor ->
                 val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
                 val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                 val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
                 if (dataCol < 0) return
@@ -542,21 +754,34 @@ class TransferServerModule(
                     val filePath = cursor.getString(dataCol) ?: continue
                     if (filePath.isEmpty()) continue
                     if (pathPredicate != null && !pathPredicate(filePath)) continue
-                    val file = File(filePath)
-                    if (!file.exists() || !file.isFile || !file.canRead() || file.name.startsWith(".")) continue
-                    val ext = file.extension.lowercase()
+                    val slashIdx = filePath.lastIndexOf('/')
+                    val fileName = if (slashIdx >= 0) filePath.substring(slashIdx + 1) else filePath
+                    if (fileName.isEmpty() || fileName.startsWith(".")) continue
+                    val dotIdx = fileName.lastIndexOf('.')
+                    val ext = if (dotIdx >= 0 && dotIdx + 1 < fileName.length) fileName.substring(dotIdx + 1).lowercase() else ""
                     if (extFilter != null && !extFilter.contains(ext)) continue
-                    val absPath = file.absolutePath
-                    if (!target.containsKey(absPath)) {
-                        val modSec = if (modCol >= 0) cursor.getLong(modCol) else 0L
-                        val lastMod = if (modSec > 0L) maxOf(modSec * 1000L, file.lastModified()) else file.lastModified()
+                    val cursorSize = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                    val modSec = if (modCol >= 0) cursor.getLong(modCol) else 0L
+                    val resolvedSize: Long
+                    val lastMod: Long
+                    if (cursorSize > 0L && modSec > 0L) {
+                        resolvedSize = cursorSize
+                        lastMod = modSec * 1000L
+                    } else {
+                        val file = File(filePath)
+                        if (!file.exists() || !file.isFile || !file.canRead()) continue
+                        resolvedSize = file.length()
+                        lastMod = if (modSec > 0L) maxOf(modSec * 1000L, file.lastModified()) else file.lastModified()
+                    }
+                    if (!target.containsKey(filePath)) {
                         val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
-                        target[absPath] = IndexedMediaEntry(
-                            name = file.name,
-                            path = absPath,
-                            size = file.length(),
+                        val finalMime = if (!mime.isNullOrEmpty()) mime else (MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream")
+                        target[filePath] = IndexedMediaEntry(
+                            name = fileName,
+                            path = filePath,
+                            size = resolvedSize,
                             lastModified = lastMod,
-                            mimeType = if (!mime.isNullOrEmpty()) mime else mimeTypeFor(file)
+                            mimeType = finalMime
                         )
                     }
                     count++
@@ -583,7 +808,7 @@ class TransferServerModule(
         fun walk(dir: File, depth: Int) {
             if (depth > maxDepth || target.size >= maxCollect) return
             val dirPath = dir.absolutePath
-            if (!visitedDirs.add(dirPath)) return
+            if (!visitedDirs.add(dir.canonicalPath)) return
             if (respectNomedia && MediaCategoryClassifier.hasNomediaMarker(dir)) return
             val files = dir.listFiles() ?: return
             for (f in files) {
@@ -746,6 +971,20 @@ class TransferServerModule(
     }
 
     private fun queryCategoryCounts(): JSONObject {
+        val now = System.currentTimeMillis()
+        synchronized(countsCacheLock) {
+            val cached = cachedCountsJson
+            if (cached != null && now - cachedCountsAtMs < 30_000L) return JSONObject(cached.toString())
+        }
+        val fresh = computeCategoryCounts()
+        synchronized(countsCacheLock) {
+            cachedCountsJson = JSONObject(fresh.toString())
+            cachedCountsAtMs = System.currentTimeMillis()
+        }
+        return fresh
+    }
+
+    private fun computeCategoryCounts(): JSONObject {
         val allFilesAccess = hasAllFilesAccess()
         val storageRoot = Environment.getExternalStorageDirectory()
         val dcimDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
@@ -812,7 +1051,7 @@ class TransferServerModule(
         fun singlePassWalk(dir: File?, depth: Int, maxDepth: Int, inNomedia: Boolean) {
             if (dir == null || depth > maxDepth || walkedCount >= maxWalkCount) return
             if (!dir.exists() || !dir.isDirectory) return
-            if (!visitedDirs.add(dir.absolutePath)) return
+            if (!visitedDirs.add(dir.canonicalPath)) return
             val dirNomedia = inNomedia || MediaCategoryClassifier.hasNomediaMarker(dir)
             val files = dir.listFiles() ?: return
             for (f in files) {
@@ -894,7 +1133,7 @@ class TransferServerModule(
         fun walk(dir: File?, depth: Int, maxDepth: Int) {
             if (dir == null || depth > maxDepth || collected.size >= maxResults) return
             if (!dir.exists() || !dir.isDirectory) return
-            if (!visitedDirs.add(dir.absolutePath)) return
+            if (!visitedDirs.add(dir.canonicalPath)) return
             val files = dir.listFiles() ?: return
             for (f in files) {
                 if (collected.size >= maxResults) break
@@ -1030,6 +1269,12 @@ class TransferServerModule(
                 sb.setLength(sb.length - 1)
                 return sb.toString()
             }
+            if (curr == '\n'.code) {
+                return sb.toString()
+            }
+            if (sb.length >= 8192) {
+                throw TransferSecurityHelper.BodyTooLargeException()
+            }
             sb.append(curr.toChar())
             prev = curr
         }
@@ -1043,42 +1288,63 @@ class TransferServerModule(
             clientSocket.sendBufferSize = 1024 * 1024
             clientSocket.use { s ->
                 val input = BufferedInputStream(s.getInputStream(), 256 * 1024)
-                val output = s.getOutputStream()
+                val output = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
+                while (isRunning) {
+                    connectionKeepAlive.set(false)
+                    val requestLine = readHeaderLine(input) ?: return
+                    val parts = requestLine.split(" ")
+                    if (parts.size < 2) return
 
-                val requestLine = readHeaderLine(input) ?: return
-                val parts = requestLine.split(" ")
-                if (parts.size < 2) return
+                    val method = parts[0].uppercase()
+                    val requestTarget = parts[1]
+                    val httpVersion = if (parts.size >= 3) parts[2].uppercase() else "HTTP/1.0"
+                    // Strip any query string so route matching is exact; queries are read via urlQueryParam.
+                    val path = requestTarget.substringBefore('?')
 
-                val method = parts[0].uppercase()
-                val requestTarget = parts[1]
-                // Strip any query string so route matching is exact; queries are read via urlQueryParam.
-                val path = requestTarget.substringBefore('?')
-
-                val headers = mutableMapOf<String, String>()
-                while (true) {
-                    val line = readHeaderLine(input) ?: break
-                    if (line.isEmpty()) break
-                    val colonIdx = line.indexOf(":")
-                    if (colonIdx > 0) {
-                        val key = line.substring(0, colonIdx).trim().lowercase()
-                        val value = line.substring(colonIdx + 1).trim()
-                        headers[key] = value
+                    val headers = mutableMapOf<String, String>()
+                    var headerCount = 0
+                    while (true) {
+                        val line = readHeaderLine(input) ?: break
+                        if (line.isEmpty()) break
+                        headerCount += 1
+                        if (headerCount > 100) {
+                            sendJsonResponse(output, 431, JSONObject().put("error", "Too many headers"))
+                            return
+                        }
+                        val colonIdx = line.indexOf(":")
+                        if (colonIdx > 0) {
+                            val key = line.substring(0, colonIdx).trim().lowercase()
+                            val value = line.substring(colonIdx + 1).trim()
+                            headers[key] = value
+                        }
                     }
-                }
 
-                if (method == "OPTIONS") {
-                    sendCorsPreflight(output)
-                    return
-                }
+                    val connHdr = headers["connection"]?.lowercase().orEmpty()
+                    val clientWantsKeepAlive = if (httpVersion == "HTTP/1.1") {
+                        !connHdr.contains("close")
+                    } else {
+                        connHdr.contains("keep-alive")
+                    }
 
-                val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-                // Long form for streamed uploads, which can exceed 2 GB.
-                val contentLengthLong = headers["content-length"]?.toLongOrNull() ?: 0L
-                val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+                    if (method == "OPTIONS") {
+                        connectionKeepAlive.set(clientWantsKeepAlive)
+                        sendCorsPreflight(output)
+                        if (!clientWantsKeepAlive) return
+                        continue
+                    }
+
+                    val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                    // Long form for streamed uploads, which can exceed 2 GB.
+                    val contentLengthLong = headers["content-length"]?.toLongOrNull() ?: 0L
+                    val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+                    val hasBody = isChunked || contentLengthLong > 0L
+                    // Default to keep-alive only when there is no unread request body on the wire.
+                    connectionKeepAlive.set(clientWantsKeepAlive && !hasBody)
 
                 // Read exactly contentLength bytes of the request body from the raw stream.
                 fun readFixedBody(): ByteArray {
                     if (contentLength <= 0) return ByteArray(0)
+                    if (contentLength > TransferSecurityHelper.MAX_CONTROL_BODY_BYTES) throw TransferSecurityHelper.BodyTooLargeException()
                     val body = ByteArray(contentLength)
                     var read = 0
                     while (read < contentLength) {
@@ -1101,6 +1367,7 @@ class TransferServerModule(
                         if (sizeLine.isEmpty()) continue
                         val sizeHex = sizeLine.substringBefore(';').trim()
                         val size = sizeHex.toIntOrNull(16) ?: break
+                        if (size < 0 || size > TransferSecurityHelper.MAX_CONTROL_BODY_BYTES - out.size()) throw TransferSecurityHelper.BodyTooLargeException()
                         if (size == 0) {
                             // Consume optional trailers up to the terminating blank line.
                             while (true) {
@@ -1125,6 +1392,12 @@ class TransferServerModule(
 
                 fun readBody(): ByteArray = if (isChunked) readChunkedBody() else readFixedBody()
 
+                if (TransferSecurityHelper.isTokenProtectedRoute(path) && !hasValidAccessToken(headers, urlQueryParam(requestTarget, "token"))) {
+                    sendJsonResponse(output, 401, JSONObject().put("error", "Unauthorized"))
+                    return
+                }
+
+                try {
                 when {
                     path == "/v1/info" && method == "GET" -> {
                         val json = JSONObject().apply {
@@ -1160,6 +1433,10 @@ class TransferServerModule(
                             sendJsonResponse(output, 400, JSONObject().put("error", "invalid_session_id"))
                             return
                         }
+                        if (acceptedSessions.contains(sessionId)) {
+                            sendJsonResponse(output, 409, JSONObject().put("error", "session_already_active"))
+                            return
+                        }
                         if (activeSessions.size >= 64 && !activeSessions.containsKey(sessionId)) {
                             sendJsonResponse(output, 429, JSONObject().put("error", "too_many_sessions"))
                             return
@@ -1174,15 +1451,37 @@ class TransferServerModule(
                             filesArray.optJSONObject(0)?.optString("fileName") ?: "file"
                         } else "file"
                         for (i in 0 until filesArray.length()) {
-                            totalBytes += filesArray.optJSONObject(i)?.optLong("fileSize") ?: 0L
+                            val fObj = filesArray.optJSONObject(i)
+                            val fid = fObj?.optString("fileId").orEmpty()
+                            if (!safeIdPattern.matches(fid) || fid.all { it == '.' }) {
+                                sendJsonResponse(output, 400, JSONObject().put("error", "invalid_file_id"))
+                                return
+                            }
+                            val conflictsActive = activeSessions.entries.any { (otherSid, otherJson) ->
+                                if (otherSid == sessionId) return@any false
+                                val arr = otherJson.optJSONArray("files") ?: return@any false
+                                (0 until arr.length()).any { arr.optJSONObject(it)?.optString("fileId") == fid }
+                            }
+                            if (conflictsActive) {
+                                sendJsonResponse(output, 409, JSONObject().put("error", "file_id_in_use"))
+                                return
+                            }
+                            totalBytes += fObj?.optLong("fileSize") ?: 0L
                         }
 
+                        pruneExpiredSessions()
                         activeSessions[sessionId] = sessionJson
+                        sessionTimestamps[sessionId] = System.currentTimeMillis()
+                        val remainingIds: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+                        for (i in 0 until filesArray.length()) {
+                            filesArray.optJSONObject(i)?.optString("fileId")?.takeIf { it.isNotEmpty() }?.let { remainingIds.add(it) }
+                        }
                         sessionMetricsMap[sessionId] = SessionMetrics(
                             sessionId = sessionId,
                             fileName = if (filesArray.length() == 1) firstFileName else "${filesArray.length()} files",
                             totalBytes = totalBytes,
-                            startTime = System.currentTimeMillis()
+                            startTime = System.currentTimeMillis(),
+                            remainingFileIds = remainingIds
                         )
 
                         // Register the latch BEFORE emitting to JS.
@@ -1201,11 +1500,18 @@ class TransferServerModule(
                         showIncomingRequestNotification(sessionId, senderName, filesArray.length())
 
                         // Wait for explicit user approval (max 30 seconds).
-                        latch.await(30, TimeUnit.SECONDS)
+                        val answered = latch.await(30, TimeUnit.SECONDS)
                         val accepted = approvalResults.remove(sessionId) ?: false
                         pendingApprovals.remove(sessionId)
 
                         if (!accepted) {
+                            if (!answered) {
+                                sendEvent("IncomingSessionTimeout", Arguments.createMap().apply {
+                                    putString("sessionId", sessionId)
+                                })
+                            }
+                            activeSessions.remove(sessionId)
+                            sessionTimestamps.remove(sessionId)
                             sessionMetricsMap.remove(sessionId)
                             val rejectResp = JSONObject().apply {
                                 put("sessionId", sessionId)
@@ -1224,9 +1530,11 @@ class TransferServerModule(
                             }
 
                             acceptedSessions.add(sessionId)
+                            val sessionToken = issueSessionToken(sessionId)
                             val resp = JSONObject().apply {
                                 put("sessionId", sessionId)
                                 put("accepted", true)
+                                put("sessionToken", sessionToken)
                                 put("resume", resumeObj)
                                 // Senders may upload each file as one request to /v1/stream.
                                 put("stream", true)
@@ -1250,7 +1558,7 @@ class TransferServerModule(
                         val existingBytes = if (partFile.isFile) partFile.length() else 0L
                         val validId = safeIdPattern.matches(fileId) && !fileId.all { it == '.' }
 
-                        if (!acceptedSessions.contains(sessionId) || fileObj == null || !validId) {
+                        if (!acceptedSessions.contains(sessionId) || !hasValidSessionToken(sessionId, headers) || fileObj == null || !validId) {
                             sendJsonResponse(output, 403, JSONObject().put("error", "Unknown or unapproved session/file"))
                         } else if (isChunked || offset < 0 || offset > existingBytes) {
                             sendJsonResponse(
@@ -1258,9 +1566,10 @@ class TransferServerModule(
                                 409,
                                 JSONObject().put("error", "Bad offset or body encoding").put("expectedOffset", existingBytes)
                             )
-                        } else if (offset + contentLengthLong > declaredSize) {
+                        } else if (contentLengthLong < 0L || contentLengthLong > declaredSize - offset) {
                             sendJsonResponse(output, 413, JSONObject().put("error", "Upload exceeds the declared file size"))
                         } else {
+                            enterSessionWork(sessionId)
                             val digestKey = "$sessionId:$fileId"
                             streamDigests.remove(digestKey)
                             val digest = if (offset == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
@@ -1314,9 +1623,11 @@ class TransferServerModule(
                                 }
                             } finally {
                                 releaseWifiLock()
+                                leaveSessionWork(sessionId)
                             }
                             // Sender disconnected: keep the partial file so the next session resumes from it.
                             if (received < contentLengthLong) return
+                            connectionKeepAlive.set(clientWantsKeepAlive)
                             if (digest != null) {
                                 val hex = digest.digest().joinToString("") { String.format("%02x", it) }
                                 streamDigests[digestKey] = Pair(hex, offset + received)
@@ -1335,18 +1646,43 @@ class TransferServerModule(
                     path == "/v1/chunk" && method == "PUT" -> {
                         val sessionId = headers["x-localshare-session-id"] ?: ""
                         val fileId = headers["x-file-id"] ?: ""
-                        val offset = headers["x-offset"]?.toLongOrNull() ?: 0L
-                        streamDigests.remove("$sessionId:$fileId")
-
-                        val writtenLength: Long
-                        if (contentLength > 0 && !isChunked) {
-                            chunkEngine.writeChunkFromStream(fileId, offset, input, contentLength.toLong())
-                            writtenLength = contentLength.toLong()
-                        } else {
-                            val chunkBytes = readBody()
-                            chunkEngine.writeChunk(fileId, offset, chunkBytes)
-                            writtenLength = chunkBytes.size.toLong()
+                        val offset = headers["x-offset"]?.toLongOrNull() ?: -1L
+                        val fileObj = activeSessions[sessionId]?.optJSONArray("files")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.firstOrNull { it.optString("fileId") == fileId }
                         }
+                        val declaredSize = fileObj?.optLong("fileSize", 0L) ?: 0L
+                        val validId = safeIdPattern.matches(fileId) && !fileId.all { it == '.' }
+                        val existingBytes = if (validId) chunkEngine.getResumeOffset(fileId) else 0L
+
+                        if (!acceptedSessions.contains(sessionId) || !hasValidSessionToken(sessionId, headers) || fileObj == null || !validId) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Unknown or unapproved session/file"))
+                        } else {
+                            val incomingLen = if (!isChunked && contentLengthLong > 0L) contentLengthLong else 0L
+                            val placementStatus = TransferSecurityHelper.validateChunkPlacement(isChunked, offset, existingBytes, incomingLen, declaredSize)
+                            if (placementStatus == 409) {
+                                sendJsonResponse(output, 409, JSONObject().put("error", "Bad offset or chunked encoding").put("expectedOffset", existingBytes))
+                            } else if (placementStatus == 413 || (!isChunked && contentLengthLong > TransferSecurityHelper.MAX_CONTROL_BODY_BYTES.toLong())) {
+                                sendJsonResponse(output, 413, JSONObject().put("error", "Chunk exceeds declared file size or max chunk limit"))
+                            } else {
+                                enterSessionWork(sessionId)
+                                streamDigests.remove("$sessionId:$fileId")
+                                val writtenLength: Long
+                                try {
+                                    if (contentLengthLong > 0L && !isChunked) {
+                                        chunkEngine.writeChunkFromStream(fileId, offset, input, contentLengthLong)
+                                        writtenLength = contentLengthLong
+                                    } else {
+                                        val chunkBytes = readBody()
+                                        if (declaredSize >= 0L && offset + chunkBytes.size.toLong() > declaredSize) {
+                                            sendJsonResponse(output, 413, JSONObject().put("error", "Chunk exceeds declared file size"))
+                                            return
+                                        }
+                                        chunkEngine.writeChunk(fileId, offset, chunkBytes)
+                                        writtenLength = chunkBytes.size.toLong()
+                                    }
+                                } finally {
+                                    leaveSessionWork(sessionId)
+                                }
 
                         val metrics = sessionMetricsMap[sessionId]
                         val now = System.currentTimeMillis()
@@ -1396,6 +1732,8 @@ class TransferServerModule(
                             put("received", writtenLength)
                         }
                         sendJsonResponse(output, 200, ack)
+                            }
+                        }
                     }
 
                     path == "/v1/file/commit" && method == "POST" -> {
@@ -1403,30 +1741,38 @@ class TransferServerModule(
                         val sessionId = commitJson.optString("sessionId")
                         val fileId = commitJson.optString("fileId")
                         val expectedSha256 = commitJson.optString("sha256")
+                        val sessionJson = activeSessions[sessionId]
+                        val fileObj = sessionJson?.optJSONArray("files")?.let { filesArr ->
+                            (0 until filesArr.length()).mapNotNull { filesArr.optJSONObject(it) }.firstOrNull { it.optString("fileId") == fileId }
+                        }
+                        val validId = safeIdPattern.matches(fileId) && !fileId.all { it == '.' }
+                        if (!acceptedSessions.contains(sessionId) || !hasValidSessionToken(sessionId, headers) || fileObj == null || !validId) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Unknown or unapproved session/file"))
+                            return
+                        }
+                        sessionTimestamps[sessionId] = System.currentTimeMillis()
 
                         val partFile = File(receivedDir, "$fileId.localshare.part")
+                        if (!partFile.exists()) {
+                            sendJsonResponse(output, 404, JSONObject().put("error", "Partial file not found"))
+                            return
+                        }
                         // Reuse the hash computed while the file streamed in when it covers the
                         // whole file; otherwise (chunked or resumed upload) read the file back.
                         val cachedDigest = streamDigests.remove("$sessionId:$fileId")
-                        val actualSha = when {
-                            !partFile.exists() -> ""
-                            cachedDigest != null && cachedDigest.second == partFile.length() -> cachedDigest.first
-                            else -> HashingModule.computeSha256(partFile)
+                        val actualSha = if (cachedDigest != null && cachedDigest.second == partFile.length()) {
+                            cachedDigest.first
+                        } else {
+                            HashingModule.computeSha256(partFile)
                         }
 
-                        val sessionJson = activeSessions[sessionId]
-                        val advertisedName = sessionJson?.optJSONArray("files")?.let { filesArr ->
-                            (0 until filesArr.length())
-                                .mapNotNull { filesArr.optJSONObject(it) }
-                                .firstOrNull { it.optString("fileId") == fileId }
-                                ?.optString("fileName")
-                        }
+                        val advertisedName = fileObj.optString("fileName")
                         val originalName = advertisedName
                             ?.let { File(it).name }
                             ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
                             ?: fileId
 
-                        val verified = actualSha.equals(expectedSha256, ignoreCase = true)
+                        val verified = expectedSha256.length == 64 && actualSha.equals(expectedSha256, ignoreCase = true)
                         val resp = JSONObject().apply {
                             put("sessionId", sessionId)
                             put("fileId", fileId)
@@ -1446,16 +1792,36 @@ class TransferServerModule(
                                 )
                             } catch (_: Exception) {}
 
-                            val metrics = sessionMetricsMap.remove(sessionId)
+                            invalidateCategoryCountsCache()
+                            val metrics = sessionMetricsMap[sessionId]
+                            val totalSessionBytes = metrics?.totalBytes ?: finalFile.length()
+                            if (metrics != null) {
+                                metrics.remainingFileIds.remove(fileId)
+                                if (metrics.remainingFileIds.isEmpty()) {
+                                    cleanupSessionResources(sessionId, removeParts = false)
+                                }
+                            } else {
+                                cleanupSessionResources(sessionId, removeParts = false)
+                            }
                             val eventParams = Arguments.createMap().apply {
                                 putString("sessionId", sessionId)
                                 putString("fileId", fileId)
                                 putString("fileName", finalFile.name)
                                 putString("savedPath", finalFile.absolutePath)
                                 putDouble("fileSize", finalFile.length().toDouble())
-                                putDouble("totalBytes", (metrics?.totalBytes ?: finalFile.length()).toDouble())
+                                putDouble("totalBytes", totalSessionBytes.toDouble())
+                                putInt("remainingFiles", metrics?.remainingFileIds?.size ?: 0)
                             }
                             sendEvent("FileReceived", eventParams)
+                        } else {
+                            if (partFile.exists()) partFile.delete()
+                            val metrics = sessionMetricsMap[sessionId]
+                            if (metrics != null) {
+                                metrics.remainingFileIds.remove(fileId)
+                                if (metrics.remainingFileIds.isEmpty()) {
+                                    cleanupSessionResources(sessionId, removeParts = false)
+                                }
+                            }
                         }
 
                         sendJsonResponse(output, if (verified) 200 else 400, resp)
@@ -1470,25 +1836,47 @@ class TransferServerModule(
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else true
                             )
                             sendJsonResponse(output, 200, listing)
+                        } catch (_: SecurityException) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
                         } catch (e: Exception) {
                             sendJsonResponse(output, 404, JSONObject().put("error", e.message ?: "List failed"))
                         }
                     }
 
+                    path == "/v1/cancel" && method == "POST" -> {
+                        val querySid = urlQueryParam(requestTarget, "sessionId").orEmpty()
+                        val bodySid = try {
+                            val b = readBody()
+                            if (b.isNotEmpty()) JSONObject(String(b, Charsets.UTF_8)).optString("sessionId") else ""
+                        } catch (_: Exception) { "" }
+                        val sid = querySid.ifEmpty { bodySid }
+                        if (!safeIdPattern.matches(sid)) {
+                            sendJsonResponse(output, 400, JSONObject().put("error", "invalid_session_id"))
+                        } else if (!hasValidSessionToken(sid, headers)) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "invalid_session_token"))
+                        } else {
+                            cleanupSessionResources(sid, removeParts = true)
+                            sendJsonResponse(output, 200, JSONObject().apply { put("cancelled", true); put("sessionId", sid) })
+                        }
+                    }
+
                     path == "/v1/fs/download" && method == "GET" -> {
                         val requested = urlQueryParam(requestTarget, "path")
-                        val target = if (requested.isNullOrEmpty()) null else File(requested)
+                        val target = if (requested.isNullOrEmpty()) null else try {
+                            TransferSecurityHelper.resolveConfinedPath(browseRoot(), requested)
+                        } catch (_: SecurityException) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
+                            return
+                        }
                         if (target == null || !target.exists() || !target.isFile) {
                             sendJsonResponse(output, 404, JSONObject().put("error", "File not found"))
                         } else {
+                            val safeDownloadName = target.name.replace(Regex("[\\r\\n\"\\\\]"), "_")
                             val header = "HTTP/1.1 200 OK\r\n" +
                                     "Content-Type: application/octet-stream\r\n" +
                                     "Content-Length: ${target.length()}\r\n" +
-                                    "Content-Disposition: attachment; filename=\"${target.name}\"\r\n" +
-                                    "Access-Control-Allow-Origin: *\r\n" +
-                                    "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n" +
-                                    "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
-                                    "Connection: close\r\n\r\n"
+                                    "Content-Disposition: attachment; filename=\"$safeDownloadName\"\r\n" +
+                                    "Connection: ${connHeader()}\r\n\r\n"
                             output.write(header.toByteArray(Charsets.UTF_8))
                             acquireWifiLock()
                             try {
@@ -1509,7 +1897,12 @@ class TransferServerModule(
 
                     path == "/v1/fs/stream" && method == "GET" -> {
                         val requested = urlQueryParam(requestTarget, "path")
-                        val target = if (requested.isNullOrEmpty()) null else File(requested)
+                        val target = if (requested.isNullOrEmpty()) null else try {
+                            TransferSecurityHelper.resolveConfinedPath(browseRoot(), requested)
+                        } catch (_: SecurityException) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
+                            return
+                        }
                         if (target == null || !target.exists() || !target.isFile) {
                             sendJsonResponse(output, 404, JSONObject().put("error", "File not found"))
                         } else {
@@ -1524,6 +1917,8 @@ class TransferServerModule(
                                 put("success", true)
                                 put("newPath", newPath)
                             })
+                        } catch (_: SecurityException) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
                         } catch (e: Exception) {
                             sendJsonResponse(output, 400, JSONObject().put("error", e.message ?: "Copy failed"))
                         }
@@ -1536,6 +1931,8 @@ class TransferServerModule(
                                 put("success", true)
                                 put("deletedPath", deletedPath)
                             })
+                        } catch (_: SecurityException) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Access denied"))
                         } catch (e: Exception) {
                             sendJsonResponse(output, 400, JSONObject().put("error", e.message ?: "Delete failed"))
                         }
@@ -1616,9 +2013,51 @@ class TransferServerModule(
                             resolvedAddress = if (socketRemote.isNotEmpty()) socketRemote else "127.0.0.1"
                             body.put("address", resolvedAddress)
                         }
+                        val alreadyPaired = hasValidAccessToken(headers, urlQueryParam(requestTarget, "token"))
+                        if (!alreadyPaired) {
+                            val approvalId = "live-conn-${UUID.randomUUID()}"
+                            val latch = CountDownLatch(1)
+                            pendingApprovals[approvalId] = latch
+                            val senderName = body.optString("displayName").ifEmpty { resolvedAddress.ifEmpty { "Nearby Device" } }
+                            val senderDeviceId = body.optString("deviceId").ifEmpty { "live-${resolvedAddress.ifEmpty { "peer" }}" }
+                            val syntheticSession = JSONObject().apply {
+                                put("sessionId", approvalId)
+                                put("sender", JSONObject().apply {
+                                    put("deviceId", senderDeviceId)
+                                    put("displayName", senderName)
+                                    put("fingerprint", body.optString("fingerprint", ""))
+                                })
+                                put("files", JSONArray().put(JSONObject().apply {
+                                    put("fileId", "live-link")
+                                    put("fileName", "Live connection & file access")
+                                    put("fileSize", 0L)
+                                }))
+                            }
+                            val params = Arguments.createMap().apply {
+                                putString("sessionId", approvalId)
+                                putString("rawJson", syntheticSession.toString())
+                                putString("senderName", senderName)
+                                putInt("fileCount", 1)
+                                putDouble("totalBytes", 0.0)
+                            }
+                            sendEvent("IncomingSession", params)
+                            latch.await(30, TimeUnit.SECONDS)
+                            val accepted = approvalResults.remove(approvalId) ?: false
+                            pendingApprovals.remove(approvalId)
+                            if (!accepted) {
+                                sendJsonResponse(output, 403, JSONObject().put("error", "Live connection rejected"))
+                                return
+                            }
+                        }
+                        val issuedToken = if (alreadyPaired) {
+                            TransferSecurityHelper.extractToken(headers, urlQueryParam(requestTarget, "token"))
+                        } else {
+                            issueAccessToken()
+                        }
                         connectedPeer = body
                         val resp = JSONObject().apply {
                             put("connected", true)
+                            put("accessToken", issuedToken)
                             put("device", JSONObject().apply {
                                 put("deviceId", selfDeviceId)
                                 put("displayName", selfDisplayName)
@@ -1665,13 +2104,11 @@ class TransferServerModule(
                     path == "/v1/clipboard" && method == "POST" -> {
                         val body = JSONObject(String(readBody(), Charsets.UTF_8))
                         val text = body.optString("text", "")
-                        val hash = body.optString("hash", "")
                         val senderId = body.optString("senderDeviceId", "")
 
-                        val incomingHash = if (hash.isNotEmpty()) hash else {
-                            val md = java.security.MessageDigest.getInstance("SHA-256")
-                            md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { String.format("%02x", it) }
-                        }
+                        // Always compute SHA-256 server-side so peers cannot poison clipboard dedup.
+                        val md = java.security.MessageDigest.getInstance("SHA-256")
+                        val incomingHash = md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { String.format("%02x", it) }
 
                         if (incomingHash.isNotEmpty() && (incomingHash == lastClipboardHash || incomingHash == ClipboardSyncState.lastHash)) {
                             sendJsonResponse(output, 200, JSONObject().apply {
@@ -1699,10 +2136,18 @@ class TransferServerModule(
                         sendJsonResponse(output, 404, JSONObject().put("error", "Not found"))
                     }
                 }
+                } catch (_: TransferSecurityHelper.BodyTooLargeException) {
+                    connectionKeepAlive.set(false)
+                    sendJsonResponse(output, 413, JSONObject().put("error", "Payload too large"))
+                }
+                if (connectionKeepAlive.get() != true) return
+                }
             }
         } catch (e: Exception) {
             // Socket disconnects or malformed requests must never crash the app.
             e.printStackTrace()
+        } finally {
+            connectionKeepAlive.remove()
         }
     }
 
@@ -1734,12 +2179,25 @@ class TransferServerModule(
                 manager.createNotificationChannel(channel)
             }
 
+            val launchIntent = reactApplicationContext.packageManager
+                .getLaunchIntentForPackage(reactApplicationContext.packageName)
+                ?.apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP }
+            val contentIntent = launchIntent?.let {
+                android.app.PendingIntent.getActivity(
+                    reactApplicationContext,
+                    sessionId.hashCode(),
+                    it,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+
             val notification = NotificationCompat.Builder(reactApplicationContext, REQUEST_CHANNEL_ID)
                 .setContentTitle("Incoming file transfer")
                 .setContentText("Incoming file transfer from $senderName ($fileCount file(s))")
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
+                .apply { if (contentIntent != null) setContentIntent(contentIntent) }
                 .build()
 
             manager.notify(REQUEST_NOTIFICATION_ID + (sessionId.hashCode() and 0xFFFF), notification)
@@ -1750,11 +2208,7 @@ class TransferServerModule(
 
     private fun sendCorsPreflight(output: OutputStream) {
         val header = "HTTP/1.1 204 No Content\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
-                "Access-Control-Max-Age: 86400\r\n" +
-                "Connection: close\r\n\r\n"
+                "Connection: ${connHeader()}\r\n\r\n"
         output.write(header.toByteArray(Charsets.UTF_8))
         output.flush()
     }
@@ -1768,6 +2222,7 @@ class TransferServerModule(
         val now = System.currentTimeMillis()
         val elapsed = now - metrics.lastEmittedTime
         if (!force && elapsed < 150) return
+        sessionTimestamps[sessionId] = now
         val speed = if (elapsed > 0) ((transferred - metrics.lastEmittedBytes) * 1000.0) / elapsed else 0.0
         metrics.lastEmittedTime = now
         metrics.lastEmittedBytes = transferred
@@ -1790,10 +2245,8 @@ class TransferServerModule(
         val header = "HTTP/1.1 $statusCode $statusText\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Content-Type, Range, x-localshare-session-id, x-file-id, x-offset\r\n" +
-                "Connection: close\r\n\r\n"
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Connection: ${connHeader()}\r\n\r\n"
         output.write(header.toByteArray(Charsets.UTF_8))
         output.write(bytes)
         output.flush()

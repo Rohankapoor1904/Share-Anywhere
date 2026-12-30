@@ -4,10 +4,21 @@ const path = require('path');
 const os = require('os');
 const { LocalSendGateway } = require('../../nodejs-assets/nodejs-project/localsend-gateway');
 
-function listenOnRandomPort(server) {
+function listenOnRandomPort(server, host = '0.0.0.0') {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+    server.listen(0, host, () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server || !server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
   });
 }
 
@@ -141,32 +152,39 @@ describe('LocalSend v2.2 Interop Real-HTTP Integration Tests (§9, §12.2)', () 
       enableMulticast: false,
       storageDir: dir
     });
-    await gateway.start();
-    const announcement = gateway.buildAnnouncement();
-    expect(announcement.port).toBe(gateway.port);
-    expect(announcement.port).toBe(gateway.httpServer.address().port);
-    expect(announcement.announcement).toBe(true);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      await gateway.start();
+      const announcement = gateway.buildAnnouncement();
+      expect(announcement.port).toBe(gateway.port);
+      expect(announcement.port).toBe(gateway.httpServer.address().port);
+      expect(announcement.announcement).toBe(true);
+    } finally {
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('the LocalSend HTTP server falls back to the next candidate port', async () => {
     const blocker = http.createServer();
-    const busyPort = await listenOnRandomPort(blocker);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localsend-port-'));
-    const gateway = new LocalSendGateway({
-      port: busyPort,
-      portCandidates: [busyPort, 0],
-      enableMulticast: false,
-      storageDir: dir
-    });
+    let gateway;
+    try {
+      const busyPort = await listenOnRandomPort(blocker);
+      gateway = new LocalSendGateway({
+        port: busyPort,
+        portCandidates: [busyPort, 0],
+        enableMulticast: false,
+        storageDir: dir
+      });
 
-    await gateway.start();
-    expect(gateway.port).not.toBe(busyPort);
-    expect(gateway.port).toBeGreaterThan(0);
-    await gateway.stop();
-    await new Promise((resolve) => blocker.close(resolve));
-    fs.rmSync(dir, { recursive: true, force: true });
+      await gateway.start();
+      expect(gateway.port).not.toBe(busyPort);
+      expect(gateway.port).toBeGreaterThan(0);
+    } finally {
+      if (gateway) await gateway.stop();
+      await closeServer(blocker);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('prepare-upload returns 507 when the declared bytes do not fit', async () => {
@@ -177,95 +195,106 @@ describe('LocalSend v2.2 Interop Real-HTTP Integration Tests (§9, §12.2)', () 
       minFreeBytes: Number.MAX_SAFE_INTEGER,
       storageDir: dir
     });
-    await gateway.start();
-    const res = await makeRequest({
-      hostname: '127.0.0.1',
-      port: gateway.port,
-      path: '/api/localsend/v2/prepare-upload',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    }, {
-      info: { alias: 'No Space Sender' },
-      files: { 'ls-nospace': { id: 'ls-nospace', fileName: 'big.bin', size: 1024, fileType: 'application/octet-stream' } }
-    });
+    try {
+      await gateway.start();
+      const res = await makeRequest({
+        hostname: '127.0.0.1',
+        port: gateway.port,
+        path: '/api/localsend/v2/prepare-upload',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        info: { alias: 'No Space Sender' },
+        files: { 'ls-nospace': { id: 'ls-nospace', fileName: 'big.bin', size: 1024, fileType: 'application/octet-stream' } }
+      });
 
-    expect(res.statusCode).toBe(507);
-    expect(res.body.error).toContain('disk space');
-    expect(gateway.sessions.size).toBe(0);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+      expect(res.statusCode).toBe(507);
+      expect(res.body.error).toContain('disk space');
+      expect(gateway.sessions.size).toBe(0);
+    } finally {
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('cancel stops an in-flight upload and deletes the partial file', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localsend-cancel-'));
     const gateway = new LocalSendGateway({ port: 0, enableMulticast: false, storageDir: dir });
-    await gateway.start();
-    const fileId = 'ls-cancel';
-    const fileName = 'cancel-me.bin';
-    const prep = await makeRequest({
-      hostname: '127.0.0.1',
-      port: gateway.port,
-      path: '/api/localsend/v2/prepare-upload',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    }, {
-      info: { alias: 'Cancel Sender' },
-      files: { [fileId]: { id: fileId, fileName, size: 1024 * 1024, fileType: 'application/octet-stream' } }
-    });
-    expect(prep.statusCode).toBe(200);
-    const { sessionId, files } = prep.body;
+    let uploadReq;
+    try {
+      await gateway.start();
+      const fileId = 'ls-cancel';
+      const fileName = 'cancel-me.bin';
+      const prep = await makeRequest({
+        hostname: '127.0.0.1',
+        port: gateway.port,
+        path: '/api/localsend/v2/prepare-upload',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        info: { alias: 'Cancel Sender' },
+        files: { [fileId]: { id: fileId, fileName, size: 1024 * 1024, fileType: 'application/octet-stream' } }
+      });
+      expect(prep.statusCode).toBe(200);
+      const { sessionId, files } = prep.body;
 
-    const uploadReq = http.request({
-      hostname: '127.0.0.1',
-      port: gateway.port,
-      path: `/api/localsend/v2/upload?sessionId=${sessionId}&fileId=${fileId}&token=${files[fileId]}`,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': 1024 * 1024 }
-    });
-    let uploadError = null;
-    uploadReq.on('error', (err) => { uploadError = err; });
-    uploadReq.write(Buffer.alloc(64 * 1024, 7));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+      uploadReq = http.request({
+        hostname: '127.0.0.1',
+        port: gateway.port,
+        path: `/api/localsend/v2/upload?sessionId=${sessionId}&fileId=${fileId}&token=${files[fileId]}`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': 1024 * 1024 }
+      });
+      let uploadError = null;
+      uploadReq.on('error', (err) => { uploadError = err; });
+      uploadReq.write(Buffer.alloc(64 * 1024, 7));
+      await new Promise((resolve) => setTimeout(resolve, 100));
 
-    const cancel = await makeRequest({
-      hostname: '127.0.0.1',
-      port: gateway.port,
-      path: `/api/localsend/v2/cancel?sessionId=${sessionId}`,
-      method: 'POST'
-    });
-    expect(cancel.statusCode).toBe(200);
-    expect(cancel.body.ok).toBe(true);
-    expect(gateway.sessions.has(sessionId)).toBe(false);
+      const cancel = await makeRequest({
+        hostname: '127.0.0.1',
+        port: gateway.port,
+        path: `/api/localsend/v2/cancel?sessionId=${sessionId}`,
+        method: 'POST'
+      });
+      expect(cancel.statusCode).toBe(200);
+      expect(cancel.body.ok).toBe(true);
+      expect(gateway.sessions.has(sessionId)).toBe(false);
 
-    uploadReq.destroy();
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(fs.readdirSync(dir).filter((name) => name.startsWith('cancel-me'))).toEqual([]);
-    expect(uploadError === null || typeof uploadError.message === 'string').toBe(true);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+      uploadReq.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(fs.readdirSync(dir).filter((name) => name.startsWith('cancel-me'))).toEqual([]);
+      expect(uploadError === null || typeof uploadError.message === 'string').toBe(true);
+    } finally {
+      if (uploadReq && !uploadReq.destroyed) uploadReq.destroy();
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('pruneExpiredSessions drops an idle upload session', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localsend-prune-'));
     const gateway = new LocalSendGateway({ port: 0, enableMulticast: false, storageDir: dir });
-    await gateway.start();
-    const prep = await makeRequest({
-      hostname: '127.0.0.1',
-      port: gateway.port,
-      path: '/api/localsend/v2/prepare-upload',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    }, {
-      info: { alias: 'Idle Sender' },
-      files: { 'ls-idle': { id: 'ls-idle', fileName: 'idle.bin', size: 10, fileType: 'application/octet-stream' } }
-    });
-    const { sessionId } = prep.body;
-    gateway.sessions.get(sessionId).lastActivityAt = Date.now() - gateway.sessionTtlMs - 1;
+    try {
+      await gateway.start();
+      const prep = await makeRequest({
+        hostname: '127.0.0.1',
+        port: gateway.port,
+        path: '/api/localsend/v2/prepare-upload',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        info: { alias: 'Idle Sender' },
+        files: { 'ls-idle': { id: 'ls-idle', fileName: 'idle.bin', size: 10, fileType: 'application/octet-stream' } }
+      });
+      const { sessionId } = prep.body;
+      gateway.sessions.get(sessionId).lastActivityAt = Date.now() - gateway.sessionTtlMs - 1;
 
-    expect(gateway.pruneExpiredSessions()).toBe(1);
-    expect(gateway.sessions.has(sessionId)).toBe(false);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+      expect(gateway.pruneExpiredSessions()).toBe(1);
+      expect(gateway.sessions.has(sessionId)).toBe(false);
+    } finally {
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('an upload cannot leave the storage folder, and its token is single-use', async () => {

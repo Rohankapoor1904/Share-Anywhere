@@ -160,13 +160,18 @@ export class NearbyController {
 
   /**
    * Ask the platform whether Nearby can run (Google Play Services present).
-   * @returns {Promise<{ supported: boolean, reason: string }>}
+   * @returns {Promise<{ supported: boolean, reason: string, bluetoothOn: boolean, locationOn: boolean }>}
    */
   async checkSupport() {
     const result = await this.transport.isSupported();
     this.supported = Boolean(result && result.supported);
     this.unsupportedReason = this.supported ? '' : String((result && result.reason) || 'Nearby is not available');
-    return { supported: this.supported, reason: this.unsupportedReason };
+    return {
+      supported: this.supported,
+      reason: this.unsupportedReason,
+      bluetoothOn: result && typeof result.bluetoothOn === 'boolean' ? result.bluetoothOn : true,
+      locationOn: result && typeof result.locationOn === 'boolean' ? result.locationOn : true
+    };
   }
 
   /** Bind native events (idempotent). */
@@ -198,9 +203,19 @@ export class NearbyController {
   async startDiscovery() {
     if (!this.supported) return;
     this.attach();
-    await this.transport.startAdvertising(this._endpointInfo());
-    await this.transport.startDiscovery();
-    this.active = true;
+    const [advRes, discRes] = await Promise.allSettled([
+      this.transport.startAdvertising(this._endpointInfo()),
+      this.transport.startDiscovery()
+    ]);
+    const advOk = advRes.status === 'fulfilled';
+    const discOk = discRes.status === 'fulfilled';
+    this.active = advOk || discOk;
+    if (!advOk || !discOk) {
+      const msgs = [];
+      if (!advOk) msgs.push(advRes.reason?.message || String(advRes.reason));
+      if (!discOk) msgs.push(discRes.reason?.message || String(discRes.reason));
+      throw new Error(msgs.join(' | '));
+    }
   }
 
   /** Stop advertising/discovery; live connections and transfers keep running. */
@@ -952,6 +967,16 @@ export class NearbyController {
 
   async _maybeVerify(session, record) {
     if (!record.saved || record.verified || !session.doneShas.has(record.fileId)) return;
+    if (session.cancelled || session.finished) {
+      record.verified = true;
+      this.incomingPayloads.delete(record.payloadId);
+      try {
+        await this.transport.deleteSavedFile(record.saved.savedPath);
+      } catch (err) {
+        logger.warn(`Could not delete cancelled Nearby file ${record.saved.savedPath}:`, err.message);
+      }
+      return;
+    }
     record.verified = true;
     this.incomingPayloads.delete(record.payloadId);
     const expected = String(session.doneShas.get(record.fileId) || record.expectedSha || '').toLowerCase();

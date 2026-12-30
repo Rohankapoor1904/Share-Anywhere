@@ -57,6 +57,8 @@ class LocalHotspot(context: Context) {
         } catch (_: Exception) {}
     }
 
+    @Volatile private var ipPollThread: Thread? = null
+
     fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 
     fun currentCredentials(): Credentials? = current
@@ -90,6 +92,8 @@ class LocalHotspot(context: Context) {
         reservation = null
         current = null
         starting = false
+        ipPollThread?.interrupt()
+        ipPollThread = null
         releaseWifiLock()
         if (res != null) {
             try {
@@ -119,11 +123,12 @@ class LocalHotspot(context: Context) {
                     return
                 }
                 // The interface gets its address a moment after onStarted.
-                Thread {
+                val pollThread = Thread {
                     val ip = waitForHotspotIp(IP_WAIT_MS)
+                    if (Thread.currentThread().isInterrupted) return@Thread
                     main.post {
-                        starting = false
                         if (reservation !== res) return@post
+                        starting = false
                         if (ip == null) {
                             stop()
                             onError("ERR_HOTSPOT_NO_IP", "The hotspot started but its address could not be found")
@@ -134,16 +139,25 @@ class LocalHotspot(context: Context) {
                             onReady(creds)
                         }
                     }
-                }.start()
+                }
+                ipPollThread = pollThread
+                pollThread.start()
             }
 
             override fun onStopped() {
                 val wasActive = current != null
+                val wasStarting = starting
                 reservation = null
                 current = null
                 starting = false
+                ipPollThread?.interrupt()
+                ipPollThread = null
                 releaseWifiLock()
-                if (wasActive) onStopped("The phone's hotspot was turned off")
+                if (wasActive) {
+                    onStopped("The phone's hotspot was turned off")
+                } else if (wasStarting) {
+                    onError("ERR_HOTSPOT_STOPPED", "The phone's hotspot stopped before it was ready")
+                }
             }
 
             override fun onFailed(reason: Int) {
@@ -282,7 +296,7 @@ class LocalHotspot(context: Context) {
 
     companion object {
         private const val TAG = "LocalShareHotspot"
-        private const val IP_WAIT_MS = 4000L
+        private const val IP_WAIT_MS = 8000L
         private val HOTSPOT_INTERFACE = Regex("^(ap|swlan|softap)\\d*")
         private val EXCLUDED_INTERFACE = Regex("^(rmnet|ccmni|dummy|tun|p2p|rndis|lo|v4-|clat|ip6tnl|sit|bt-pan|usb)")
     }

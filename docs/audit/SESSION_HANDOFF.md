@@ -1,6 +1,6 @@
 # LocalShare — Session Handoff (main integration)
 
-**Last updated:** 2026-12-15
+**Last updated:** 2026-12-18
 **Branch:** `main` (integrated on top of `origin/main` `fddf96b`)  
 **Project:** Share-Anywhere / LocalShare `1.2.84`
 
@@ -17,10 +17,10 @@
 | `npm run type-check` | exit 0 |
 | `npm run lint` | exit 0 |
 | `npm test -- --runInBand` | 22 suites, **178/178 tests pass** |
-| `npm run test:integration -- --runInBand` | 9 suites, **78/78 tests pass** |
-| Gradle / Kotlin build | not run here: no Java/Android SDK |
+| `npm run test:integration -- --runInBand` | 9 suites, **78/78 tests pass** (verified on Windows after `0.0.0.0` port-fallback test fix) |
+| `.\gradlew.bat :app:testDebugUnitTest` (in `android`) | BUILD SUCCESSFUL (**17/17 unit tests pass** across 5 suites) |
 
-No real Android device, emulator, Windows host, or Wi-Fi peer was available.
+No real Android device, emulator, or second Wi-Fi peer was available (`detox` is not installed).
 
 ---
 

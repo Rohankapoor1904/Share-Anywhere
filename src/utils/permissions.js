@@ -25,6 +25,9 @@ export async function hasNotificationPermission() {
   }
 }
 
+let inflightNotificationPerm = null;
+let inflightDiscoveryPerm = null;
+
 /**
  * Requests POST_NOTIFICATIONS only when it has not been granted yet, so the
  * foreground-service status notification is visible before any connection is made.
@@ -37,26 +40,40 @@ export async function ensureNotificationPermission() {
   if (Platform.OS !== 'android' || Platform.Version < 33) {
     return true;
   }
-  try {
-    const result = await PermissionsAndroid.request(
-      /** @type {any} */ (PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS)
-    );
-    return result === PermissionsAndroid.RESULTS.GRANTED;
-  } catch (err) {
-    logger.warn('Failed requesting notification permission:', err.message);
-    return false;
+  if (inflightNotificationPerm) {
+    return inflightNotificationPerm;
   }
+  inflightNotificationPerm = (async () => {
+    try {
+      const result = await PermissionsAndroid.request(
+        /** @type {any} */ (PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS)
+      );
+      return result === PermissionsAndroid.RESULTS.GRANTED;
+    } catch (err) {
+      logger.warn('Failed requesting notification permission:', err.message);
+      return false;
+    } finally {
+      inflightNotificationPerm = null;
+    }
+  })();
+  return inflightNotificationPerm;
 }
 
 /**
  * Requests all required Android runtime permissions for peer discovery (mDNS, BLE, Subnet)
  * and file storage operations across all Android API versions (Android 10 - 14+).
+ * Serialized with an in-flight guard because concurrent requestMultiple() calls can hang
+ * or drop results on Android 12-14+.
  * @returns {Promise<boolean>}
  */
 export async function requestDiscoveryPermissions() {
   if (Platform.OS !== 'android') {
     return true;
   }
+  if (inflightDiscoveryPerm) {
+    return inflightDiscoveryPerm;
+  }
+  inflightDiscoveryPerm = (async () => {
 
   try {
     const permissions = [];
@@ -93,11 +110,16 @@ export async function requestDiscoveryPermissions() {
       }
     }
 
-    // Android <= 32 requires Location for Wi-Fi and BLE scanning
+    // Location is required for Nearby Connections BLE/Wi-Fi discovery (without neverForLocation)
+    if (PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION) {
+      permissions.push(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);
+    }
+    if (PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION) {
+      permissions.push(PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION);
+    }
+
+    // Legacy storage permissions for Android <= 12
     if (Platform.Version <= 32) {
-      if (PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION) {
-        permissions.push(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);
-      }
       if (PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE) {
         permissions.push(PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE);
       }
@@ -119,6 +141,12 @@ export async function requestDiscoveryPermissions() {
   } catch (err) {
     logger.warn('Failed requesting discovery permissions:', err);
     return false;
+  }
+  })();
+  try {
+    return await inflightDiscoveryPerm;
+  } finally {
+    inflightDiscoveryPerm = null;
   }
 }
 

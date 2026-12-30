@@ -462,10 +462,12 @@ class OfflinePcModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
         val scanResponse = AdvertiseData.Builder().setIncludeDeviceName(includeName).build()
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-                val promise = pendingStart
-                pendingStart = null
-                emitState("advertising", "")
-                promise?.resolve(true)
+                main.post {
+                    val promise = pendingStart
+                    pendingStart = null
+                    emitState("advertising", "")
+                    promise?.resolve(true)
+                }
             }
 
             override fun onStartFailure(errorCode: Int) {
@@ -538,6 +540,8 @@ class OfflinePcModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
     }
 
     private fun stopInternal(releaseHotspot: Boolean) {
+        val pending = pendingStart
+        pendingStart = null
         try {
             advertiseCallback?.let { advertiser?.stopAdvertising(it) }
         } catch (e: Exception) {
@@ -559,6 +563,7 @@ class OfflinePcModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
         preparedWrites.clear()
         synchronized(lock) {
             if (releaseHotspot) {
+                sessionKey?.fill(0)
                 privateKey = null
                 sessionKey = null
                 transcript = null
@@ -569,6 +574,7 @@ class OfflinePcModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
             }
         }
         if (releaseHotspot) hotspot.stop()
+        pending?.reject("ERR_OFFLINE_PC_CANCELLED", "Offline PC session was stopped")
     }
 
     private fun buildInfo(self: JSONObject): ByteArray {
@@ -578,10 +584,12 @@ class OfflinePcModule(reactContext: ReactApplicationContext) : ReactContextBaseJ
             "\"d\":${BootstrapCrypto.jsonString(deviceId)}," +
             "\"n\":${BootstrapCrypto.jsonString(self.optString("displayName", "Phone").take(64))}," +
             "\"p\":\"android\"," +
-            "\"fp\":${BootstrapCrypto.jsonString(self.optString("fingerprint", ""))}," +
+            "\"fp\":${BootstrapCrypto.jsonString(self.optString("fingerprint", "").take(96))}," +
             "\"pk\":\"${Base64.encodeToString(publicKey, Base64.NO_WRAP)}\"," +
             "\"nonce\":\"${Base64.encodeToString(nonce, Base64.NO_WRAP)}\"}"
-        return json.toByteArray(Charsets.UTF_8)
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 512) { "BLE INFO payload exceeds 512 bytes" }
+        return bytes
     }
 
     private fun credentialsMap(creds: LocalHotspot.Credentials, port: Int): WritableMap =

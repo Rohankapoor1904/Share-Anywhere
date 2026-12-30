@@ -45,6 +45,8 @@ export class ReceiveController {
 
     /** @type {Map<string, object>} */
     this.incomingSessions = new Map();
+    /** @type {Map<string, object>} */
+    this.pendingApprovals = new Map();
     this.pruneTimer = setInterval(
       () => this.pruneExpiredSessions(),
       Math.min(60000, Math.max(1000, this.sessionTtlMs))
@@ -72,28 +74,45 @@ export class ReceiveController {
     );
 
     // User approval gate: the native server is blocking on respondToSession().
-    // Auto-approve only for already-accepted/auto-accept; otherwise prompt the user.
+    // Honor PairingEngine decisions strictly (never let autoAcceptAll bypass
+    // lockout or fingerprint mismatch). For live-connect requests and desktop
+    // senders that have no PIN entry UI, show the direct Approve dialog instead
+    // of a display-only PIN challenge that would otherwise time out after 30s.
+    const isLiveConn = Boolean(sessionReq.sessionId && String(sessionReq.sessionId).startsWith('live-conn-'));
+    const isPinlessApproval = (isLiveConn || sender.platform === 'desktop') && !sessionReq.pin && result.action === 'challenge';
     if (NativeBridge.isAvailable() && sessionReq.sessionId) {
-      if (this.pairing.settings.autoAcceptAll || result.action === 'accept') {
+      if (result.action === 'accept') {
         this._respondToNative(sessionReq.sessionId, true);
       } else {
-        this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, {
-          mode: 'approve',
-          sessionId: sessionReq.sessionId,
-          deviceId: sender.deviceId,
-          displayName: sender.displayName,
-          files: sessionReq.files || [],
-          totalBytes: (sessionReq.files || []).reduce((acc, f) => acc + (f.fileSize || 0), 0)
-        });
+        this.pendingApprovals.set(sessionReq.sessionId, sessionReq);
+        if (result.action !== 'challenge' || isPinlessApproval) {
+          if (isPinlessApproval) this.pairing.clearChallenge(sender.deviceId);
+          this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, {
+            mode: 'approve',
+            sessionId: sessionReq.sessionId,
+            deviceId: sender.deviceId,
+            displayName: sender.displayName,
+            files: sessionReq.files || [],
+            totalBytes: (sessionReq.files || []).reduce((acc, f) => acc + (f.fileSize || 0), 0)
+          });
+        }
       }
+    }
+
+    if (isLiveConn) {
+      return { accepted: result.action === 'accept', reason: result.reason };
     }
 
     if (result.action === 'accept') {
       const now = Date.now();
+      const remainingFileIds = new Set(
+        (sessionReq.files || []).map((f) => f && f.fileId).filter(Boolean)
+      );
       this.incomingSessions.set(sessionReq.sessionId, {
         ...sessionReq,
         receivedAt: now,
-        lastActivityAt: now
+        lastActivityAt: now,
+        remainingFileIds
       });
       this.events.emit(EngineEventType.TRANSFER_QUEUED, {
         sessionId: sessionReq.sessionId,
@@ -122,7 +141,31 @@ export class ReceiveController {
    * @param {boolean} accepted
    */
   respondToSession(sessionId, accepted) {
+    const pending = this.pendingApprovals.get(sessionId);
+    this.pendingApprovals.delete(sessionId);
     this._respondToNative(sessionId, accepted);
+    if (accepted && pending && !String(sessionId).startsWith('live-conn-') && !this.incomingSessions.has(sessionId)) {
+      const now = Date.now();
+      const remainingFileIds = new Set(
+        (pending.files || []).map((f) => f && f.fileId).filter(Boolean)
+      );
+      this.incomingSessions.set(sessionId, {
+        ...pending,
+        receivedAt: now,
+        lastActivityAt: now,
+        remainingFileIds
+      });
+      this.events.emit(EngineEventType.TRANSFER_QUEUED, {
+        sessionId,
+        fileName: pending.files && pending.files.length === 1
+          ? pending.files[0].fileName
+          : `${pending.files ? pending.files.length : 0} files`,
+        totalBytes: (pending.files || []).reduce((acc, f) => acc + (f.fileSize || 0), 0),
+        transferredBytes: 0,
+        direction: 'receive',
+        status: 'in_progress'
+      });
+    }
   }
 
   _respondToNative(sessionId, accepted) {
@@ -156,8 +199,20 @@ export class ReceiveController {
    * Called when a file finishes receiving and passes hash verification.
    */
   handleFileReceived(payload) {
-    const { sessionId, fileId, fileName, savedPath, fileSize, totalBytes } = payload;
-    this.incomingSessions.delete(sessionId);
+    const { sessionId, fileId, fileName, savedPath, fileSize, totalBytes, remainingFiles } = payload;
+    const session = this.incomingSessions.get(sessionId);
+    let sessionDone = true;
+    if (typeof remainingFiles === 'number') {
+      sessionDone = remainingFiles <= 0;
+    } else if (session && session.remainingFileIds instanceof Set && session.remainingFileIds.size > 0) {
+      if (fileId) session.remainingFileIds.delete(fileId);
+      sessionDone = session.remainingFileIds.size === 0;
+    }
+    if (sessionDone) {
+      this.incomingSessions.delete(sessionId);
+    } else if (session) {
+      session.lastActivityAt = Date.now();
+    }
     logger.info(`File ${fileName} successfully received and verified at ${savedPath}`);
     this.events.emit(EngineEventType.TRANSFER_COMPLETED, {
       sessionId,
@@ -166,7 +221,7 @@ export class ReceiveController {
       totalBytes: totalBytes || fileSize,
       transferredBytes: totalBytes || fileSize,
       filePath: savedPath,
-      status: 'completed',
+      status: sessionDone ? 'completed' : 'in_progress',
       direction: 'receive',
       file: {
         id: fileId,
@@ -219,6 +274,7 @@ export class ReceiveController {
       this.pruneTimer = null;
     }
     this.incomingSessions.clear();
+    this.pendingApprovals.clear();
   }
 }
 

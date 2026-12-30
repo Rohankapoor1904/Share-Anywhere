@@ -70,15 +70,38 @@ function openLogFile() {
   return null;
 }
 
+let logQueue = [];
+let logFlushing = false;
+function flushLogQueue() {
+  if (logFlushing || !logFile || logQueue.length === 0) return;
+  logFlushing = true;
+  const batch = logQueue.join('');
+  logQueue = [];
+  fs.appendFile(logFile, batch, (err) => {
+    logFlushing = false;
+    if (err) {
+      process.stderr.write(`LocalShare: log write failed: ${err.message}\n`);
+      logFile = null;
+      logQueue = [];
+      return;
+    }
+    if (logQueue.length > 0) flushLogQueue();
+  });
+}
+
 function writeLog(level, args) {
   if (!logFile) return;
-  const text = args.map((a) => (a instanceof Error ? a.stack || a.message : typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
-  try {
-    fs.appendFileSync(logFile, `${new Date().toISOString()} [${level}] ${text}\n`);
-  } catch (err) {
-    process.stderr.write(`LocalShare: log write failed: ${err.message}\n`);
-    logFile = null;
-  }
+  const text = args.map((a) => {
+    if (a instanceof Error) return a.stack || a.message;
+    if (typeof a === 'string') return a;
+    try {
+      return JSON.stringify(a);
+    } catch (_err) {
+      return String(a);
+    }
+  }).join(' ');
+  logQueue.push(`${new Date().toISOString()} [${level}] ${text}\n`);
+  flushLogQueue();
 }
 
 function wrapConsole(level, original) {
@@ -337,7 +360,7 @@ if (!gotTheLock) {
         // An incoming request blocks the peer for 30s. Surface it outside the app
         // window so the prompt is never silently missed while the app is minimized.
         engine.onIncomingRequest = (payload) => {
-          if (!mainWindow) return;
+          if (!mainWindow || mainWindow.isDestroyed()) return;
           if (mainWindow.isMinimized()) mainWindow.restore();
           mainWindow.show();
           mainWindow.focus();
@@ -353,7 +376,7 @@ if (!gotTheLock) {
               : `${sender} wants to send you ${count} file(s)`
           });
           notification.on('click', () => {
-            if (mainWindow) {
+            if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.show();
               mainWindow.focus();
             }
@@ -426,6 +449,14 @@ if (!gotTheLock) {
     mainWindow = win;
     Menu.setApplicationMenu(null);
 
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      const allowedOrigin = engine && engine.controlPort ? `http://127.0.0.1:${engine.controlPort}` : null;
+      if (!allowedOrigin || !String(targetUrl).startsWith(allowedOrigin)) {
+        event.preventDefault();
+      }
+    });
+
     // Web Bluetooth ("Connect without Wi-Fi"): Electron asks the app to pick the device.
     // The list is forwarded to the page, which shows its own picker; the event fires
     // again whenever more devices are found, so the latest callback is kept.
@@ -492,6 +523,11 @@ if (!gotTheLock) {
 
     win.on('closed', () => {
       clearTimeout(showFallback);
+      if (bluetoothSelectCallback) {
+        const cb = bluetoothSelectCallback;
+        bluetoothSelectCallback = null;
+        try { cb(''); } catch (_err) { /* chooser already settled */ }
+      }
       if (mainWindow === win) mainWindow = null;
     });
 
@@ -600,18 +636,29 @@ if (!gotTheLock) {
 
   // The window renders content supplied by other devices, so it may only open or
   // reveal files inside the received-files folder.
+  const BLOCKED_OPEN_EXTENSIONS = new Set([
+    '.exe', '.msi', '.msp', '.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe',
+    '.js', '.jse', '.wsf', '.wsh', '.lnk', '.scr', '.hta', '.com', '.pif', '.reg', '.dll'
+  ]);
+
   function isReceivedPath(targetPath) {
-    return typeof targetPath === 'string' &&
-      Boolean(engine && engine.storageDir) &&
-      fsService.isPathAllowed(targetPath, [engine.storageDir]) &&
-      fs.existsSync(targetPath);
+    if (typeof targetPath !== 'string' || !engine || !engine.storageDir) return false;
+    if (!fsService.isPathAllowed(targetPath, [engine.storageDir])) return false;
+    try {
+      return fs.statSync(targetPath).isFile();
+    } catch (_err) {
+      return false;
+    }
   }
 
   ipcMain.handle('shell:openItem', async (_event, targetPath) => {
-    if (isReceivedPath(targetPath)) {
-      return shell.openPath(targetPath);
+    if (!isReceivedPath(targetPath)) return 'Path not found';
+    const ext = path.extname(targetPath).toLowerCase();
+    if (BLOCKED_OPEN_EXTENSIONS.has(ext)) {
+      shell.showItemInFolder(targetPath);
+      return 'Executable files are shown in folder for safety';
     }
-    return 'Path not found';
+    return shell.openPath(targetPath);
   });
 
   ipcMain.handle('shell:showInFolder', async (_event, targetPath) => {
@@ -629,6 +676,15 @@ if (!gotTheLock) {
       platform: process.platform,
       arch: process.arch
     };
+  });
+
+  ipcMain.handle('clipboard:writeText', async (_event, text) => {
+    clipboard.writeText(String(text ?? ''));
+    return true;
+  });
+
+  ipcMain.handle('clipboard:readText', async () => {
+    return clipboard.readText();
   });
 
   app.whenReady()

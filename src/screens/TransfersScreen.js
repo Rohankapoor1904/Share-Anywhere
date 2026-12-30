@@ -444,7 +444,7 @@ export default function TransfersScreen() {
 
               <FlatList
                 data={filteredFiles}
-                keyExtractor={(item) => item.sessionId || item.name}
+                keyExtractor={(item, idx) => item.sessionId || item.path || item.id || `${item.name}-${idx}`}
                 contentContainerStyle={styles.listContent}
                 renderItem={({ item }) => {
                   const thumbUri = item.path && isImageFile(item.name)
@@ -534,7 +534,7 @@ export default function TransfersScreen() {
               {/* Clipboard History Feed */}
               <FlatList
                 data={clipboardHistory}
-                keyExtractor={(item, index) => `${item.hash || ''}-${index}`}
+                keyExtractor={(item, index) => `${item.hash || ''}-${item.timestamp || index}`}
                 contentContainerStyle={styles.listContent}
                 renderItem={({ item }) => (
                   <GlassCard style={styles.clipItemCard}>

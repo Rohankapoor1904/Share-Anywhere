@@ -9,9 +9,9 @@
 ## Session Handoff (Read First)
 - **Resume point:** `docs/audit/SESSION_HANDOFF.md`
 - **Latest audit:** integration entry in `docs/audit/change_log.md`
-- **Verified state:** type-check and lint exit 0; 22/22 unit suites (178/178); 9/9 integration suites (78/78).
-- **Status:** offline/Nearby features are implemented; audit hardening is partially integrated. P0-5 (desktop send path allowlist), P0-6 (JS/Node receive-session cleanup), and P0-8 (Node/desktop gateway startup + disk checks) are resolved. Remaining P0 gaps: BLE, TLS, Android LocalSend receive, iOS, native Kotlin cancel/expiry, native commit memory.
-- **Blocked verification:** `detox` is not installed; Java/Android SDK and a Windows host are unavailable here.
+- **Verified state:** type-check and lint exit 0; 22/22 unit suites (188/188); 9/9 integration suites (82/82); Android JUnit `:app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+- **Status:** Step 1 transfer-robustness fixes + Entry `2026-12-30.2` (offline Nearby discovery, mutual QR sync, faster discovery) + Entry `2026-12-30.3` (PC preserves phone callback `accessToken` on inbound `/v1/live/connect`, forwards real HTTP errors + 30s timeout on `/api/remote-categories` / `category-counts` / `search`, rebuilt Windows `.exe` + installer) are verified. Pending: live PC+phone verification with the freshly rebuilt Desktop app + iOS layer (`ios/` absent; macOS/EAS required for Xcode build).
+- **Blocked verification:** `detox` is not installed; physical Android/PC multi-device LAN/hotspot tests remain pending (`BLOCKED.md`).
 
 ## Current State
 - **Status**: feature-complete on the existing main line, but security hardening is PARTIAL. See the handoff for P0 gaps.
@@ -122,15 +122,15 @@
     - **Daylight Pristine** (id: `daylight`, crisp high-contrast light theme)
   - Interactive visual Theme Selector on `SettingsScreen` with live preview swatches and AsyncStorage persistence (`@localshare:theme_id`).
   - Dynamic React Navigation sync: active tab bar highlights, themed header backgrounds, and status bar styles (`light` / `dark`).
-- **Android Release APKs**:
-  - **Primary Phone APK (arm64-v8a)**: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk` (33.47 MB, SHA256: `FAA93E8819BAC22833C711A0E6F9A4E39D4273EDD567873888FE31A3D264AB4A`)
-  - **Emulator / WSA APK (x86_64)**: `android/app/build/outputs/apk/release/app-x86_64-release.apk` (35.17 MB, SHA256: `65B6400E36ADC981D24B5902B3AD2A8760E0494AA777DCEBF6CEFD810712C063`)
-  - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (31.85 MB, SHA256: `1FB671C72B3DF2FE222A43DC2886E09630C9C3061E085A339275C571FE4D23AF`)
-  - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (83.56 MB, SHA256: `7830CE998E1E385F8D8F1310F6916F4652B8A24268D9CB65D18C6311003DED09`)
+- **Android Release APKs** (rebuilt 2026-12-30, Entry `2026-12-30.4`):
+  - **Primary Phone APK (arm64-v8a)**: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk` (18.71 MB, SHA256: `79EA1E9F6C319BC92A198D259F338E1B5B1A55B572BABDAC20AE406838EF4A2C`)
+  - **Emulator / WSA APK (x86_64)**: `android/app/build/outputs/apk/release/app-x86_64-release.apk` (19.18 MB, SHA256: `83BEA8EC5BDDFB9D2B336E6EAC79B44DD6039F05338ABBC80369FE32F94EA27B`)
+  - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (17.53 MB, SHA256: `F5CC0CF5EB00EC715198DE57DD138CC487CE4824185D8F254172F49C5A147CF6`)
+  - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (38.45 MB, SHA256: `197E0E998F00A77B6BB7802ABD28C1A4B56A327DAB60D85E2AC045D99AF3C28A`)
 - **Test Suite**:
-  - Unit Tests: 178/178 passing across 22 suites (`npm test`).
-  - Integration Tests: 78/78 passing across 9 suites on real sockets (`npm run test:integration`).
-  - Android JUnit Tests: 17/17 passing (`./gradlew :app:testDebugUnitTest`, incl. `BootstrapCryptoTest` 7/7 and `MediaCategoryClassifierTest` 5/5).
+  - Unit Tests: 185/185 passing across 22 suites (`npm test -- --runInBand`).
+  - Integration Tests: 81/81 passing across 9 suites on real sockets (`npm run test:integration`).
+  - Android JUnit Tests: 21/21 passing across 6 suites (`./gradlew :app:testDebugUnitTest`, incl. `BootstrapCryptoTest` 7/7, `MediaCategoryClassifierTest` 5/5, `ChunkEngineTest` 3/3, `TransferSecurityHelperTest` 3/3).
   - Linter: ESLint passing with 0 warnings and 0 errors (`npm run lint`).
   - Type-Check: TypeScript checkJs passing with 0 errors (`npm run type-check`).
   - Anti-Fake Audit: 0 forbidden markers, 0 swallowed errors, 0 skipped/todo tests.
@@ -141,7 +141,7 @@
 - **Filesystem**: remote paths confined to `getAllowedRoots()` (home + drive roots on desktop because `exposeDrives: true`); shared roots cannot be deleted.
 - **Received files**: names sanitized + de-duplicated; the PC reveals them in the file manager, never executes them.
 - **Transfers**: accepted sessions return `stream: true`; senders then PUT each file once to `/v1/stream` (hash computed in flight, reused at commit) and fall back to `/v1/chunk` otherwise.
-- **Not yet hardened**: the Android Kotlin `TransferServerModule` still serves `/v1/fs/*` and `/v1/live/connect` without auth.
+- **Android native hardening (2026-12-18)**: `TransferServerModule` + `TransferSecurityHelper` enforce `x-localshare-token` / `?token=` on protected `/v1/fs/*`, `/v1/clipboard`, `/v1/telemetry`, and `/v1/live/ping|disconnect` routes, canonical `browseRoot()` path confinement, `4 MiB` control body caps, session/file/offset checks on `/v1/chunk` & `/v1/file/commit`, `/v1/cancel`, and collision-safe `ChunkEngine.commitFile()`. (`sendFileStream` TLS pinning remains deferred while LAN transfers use plaintext HTTP.)
 
 ## Architectural Map
 1. **Design System & Theme Engine (`src/theme/`)**:
@@ -151,7 +151,7 @@
    - `src/theme/index.js` (barrel exports)
 2. **JavaScript UI & Engine (`src/`)**:
    - `src/navigation/AppNavigator.js` (adaptive phone tabs / tablet rail, dynamic theming)
-   - `src/screens/` (`DevicesScreen`, `ShareHubScreen`, `TransfersScreen`, `ReceivedScreen`, `SettingsScreen`, `PermissionsScreen`, `RadarScreen`)
+   - `src/screens/` (`DevicesScreen`, `ShareHubScreen`, `TransfersScreen`, `RemoteExplorerScreen`, `SettingsScreen`, `PermissionsScreen`)
    - `src/components/` (`RadarView`, `PeerCard`, `TransferTile`, `GlassCard`, `PinDialog`, `QueueList`, `EmptyState`)
    - `src/engine/` (`LocalShareNode.js`, `EngineEvents.js`, `providers.js`, `trustStore.js`, `pairing.js`, `sendController.js`, `receiveController.js`, `models.js`)
    - `src/utils/` (`byteFormat.js`, `deviceName.js`, `errors.js`, `logger.js`, `protocol.js`)

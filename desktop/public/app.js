@@ -17,6 +17,11 @@
   let categoryRequestSeq = 0;
   let isLoadingMore = false;
   let lastSelectedCardIdx = -1;
+  let lastSelfInfo = null;
+  let lastTransfers = [];
+  let lastReceivedFiles = [];
+  let lastClipboardHistory = [];
+  let lastPairedDevices = [];
   const CATEGORY_PAGE_SIZE = 200;
 
   // Apply Theme
@@ -47,7 +52,13 @@
     search: '<circle cx="11" cy="11" r="7"/><path d="M20.5 20.5L16.2 16.2"/>',
     share: '<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/>',
     'arrow-right': '<path d="M5 12h14"/><path d="M13 6l6 6-6 6"/>',
-    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>'
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>',
+    open: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    cut: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/>',
+    paste: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
+    refresh: '<path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>',
+    power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>'
   };
 
   function icon(name, size = 18, strokeWidth = 2) {
@@ -374,6 +385,9 @@
       const typeParam = (cat === 'recent') ? 'recent' : cat;
       const res = await fetch(`/api/remote-categories?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&type=${encodeURIComponent(typeParam)}&limit=${CATEGORY_PAGE_SIZE}&offset=0`);
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
       if (reqSeq !== categoryRequestSeq || activeCategory !== cat) return;
       const entries = data.entries || [];
       galleryItems = entries;
@@ -783,6 +797,17 @@
     });
   }
 
+  async function runWithConcurrency(items, limit, worker) {
+    const queue = Array.from(items);
+    const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        await worker(next);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   // Batch Download
   const btnBatchDownload = document.getElementById('btn-batch-download');
   if (btnBatchDownload) {
@@ -791,12 +816,12 @@
       if (!peer || selectedFilePaths.size === 0) return;
       btnBatchDownload.disabled = true;
       btnBatchDownload.textContent = 'Downloading...';
-      for (const p of selectedFilePaths) {
+      await runWithConcurrency(Array.from(selectedFilePaths), 3, async (p) => {
         const item = galleryItems.find((i) => i.path === p);
         const name = item ? item.name : p.split(/[\\/]/).pop();
         const size = item ? item.size : 0;
         await pullRemoteFile(p, name, size);
-      }
+      });
       btnBatchDownload.disabled = false;
       btnBatchDownload.textContent = 'Download';
       selectedFilePaths.clear();
@@ -999,7 +1024,7 @@
     if (titleEl) titleEl.textContent = item.name;
     if (sizeEl) sizeEl.textContent = formatBytes(item.size);
 
-    const streamUrl = `http://${peer.address}:${peer.port || 53318}/v1/fs/stream?path=${encodeURIComponent(item.path)}`;
+    const streamUrl = `/api/remote-fs/stream?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&path=${encodeURIComponent(item.path)}`;
 
     if (isVideo(item.name)) {
       if (bodyEl) bodyEl.innerHTML = `<video src="${escapeHtml(streamUrl)}" controls autoplay style="max-width: 100%; max-height: 75vh; border-radius: 8px;"></video>`;
@@ -1058,7 +1083,13 @@
   }
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'Escape') {
+      if (isContextMenuOpen()) {
+        closeContextMenu();
+        return;
+      }
+      closeLightbox();
+    }
   });
 
   // ========================================================
@@ -1162,8 +1193,7 @@
     'btn-hero-disconnect',
     'btn-sidebar-disconnect',
     'btn-canvas-disconnect',
-    'btn-clipboard-disconnect',
-    'live-banner-disconnect-btn'
+    'btn-clipboard-disconnect'
   ].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener('click', disconnectPeerLive);
@@ -1177,6 +1207,7 @@
     try {
       const res = await fetch('/api/self');
       const data = await res.json();
+      lastSelfInfo = data;
 
       const selfNameEl = document.getElementById('self-name');
       if (selfNameEl) selfNameEl.textContent = data.displayName || 'PC Device';
@@ -1337,6 +1368,7 @@
       const res = await fetch('/api/clipboard-history');
       if (!res.ok) return;
       const history = await res.json();
+      lastClipboardHistory = Array.isArray(history) ? history : [];
       const countEl = document.getElementById('clipboard-history-count');
       if (countEl) countEl.textContent = history.length === 1 ? '1 item' : `${history.length} items`;
 
@@ -1348,8 +1380,8 @@
         return;
       }
 
-      listEl.innerHTML = history.map((item) => `
-        <div class="op-clip-item">
+      listEl.innerHTML = history.map((item, idx) => `
+        <div class="op-clip-item" data-index="${idx}">
           <span class="op-clip-text">${escapeHtml(item.text)}</span>
           <button class="op-clip-copy-btn" data-clip="${escapeHtml(item.text)}">Copy</button>
         </div>
@@ -1378,11 +1410,15 @@
       if (!text || !peer) return;
 
       try {
-        await fetch(`http://${peer.address}:${peer.port || 53318}/v1/clipboard`, {
+        const res = await fetch('/api/remote-clipboard/push', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, senderId: 'pc-localshare' })
+          body: JSON.stringify({ ip: peer.address, port: peer.port || 53318, text })
         });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
         clipSendInput.value = '';
         btnSendClipboard.textContent = 'Sent';
         setTimeout(() => { btnSendClipboard.textContent = 'Send to phone'; }, 1500);
@@ -1458,7 +1494,6 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Pull failed');
       showToast(`Saved "${name}" to Downloads/LocalShare`, 'success');
-      loadTransfers();
     } catch (err) {
       showToast(`Download failed: ${err.message}`, 'error');
     }
@@ -1510,93 +1545,133 @@
     }
   }
 
+  function computeTransferDisplay(t) {
+    const status = String(t.status || '');
+    const isDone = status === 'completed';
+    const isFailed = status === 'failed' || status === 'rejected' || status === 'cancelled';
+    const isActive = !isDone && !isFailed;
+    const isReceive = t.direction === 'receive' || String(t.id || '').startsWith('pull-');
+    const pct = Math.max(0, Math.min(100, Math.round(Number(t.progress) || 0)));
+    const names = Array.isArray(t.files) && t.files.length > 0 ? t.files : ['File'];
+    const title = names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0];
+    let label;
+    if (isDone) label = isReceive ? 'Received' : 'Sent';
+    else if (isFailed) label = status === 'failed' ? 'Failed' : status.charAt(0).toUpperCase() + status.slice(1);
+    else if (status === 'connecting' || status === 'queued' || status === 'pending') label = 'Waiting';
+    else label = `${pct}%`;
+    const stateClass = isDone ? 'is-done' : isFailed ? 'is-failed' : 'is-active';
+    const speed = isActive && Number(t.speed) > 0 ? `<span class="op-meta-sep">·</span><span>${formatBytes(Number(t.speed))}/s</span>` : '';
+    const sizes = isDone
+      ? formatBytes(Number(t.totalBytes) || 0)
+      : `${formatBytes(Number(t.bytesTransferred) || 0)} of ${formatBytes(Number(t.totalBytes) || 0)}`;
+    const metaHtml = `<span>${isReceive ? 'From' : 'To'} ${escapeHtml(t.peer || 'device')}</span><span class="op-meta-sep">·</span><span>${sizes}</span>${speed}<span class="op-meta-end">${escapeHtml(formatRelativeTime(t.startTime))}</span>`;
+    return { isDone, isFailed, isActive, isReceive, pct, names, title, label, stateClass, metaHtml };
+  }
+
+  function renderTransferRowHtml(t) {
+    const d = computeTransferDisplay(t);
+    const savedPath = t.savedPath || '';
+    const canPreview = d.isDone && Boolean(savedPath);
+    const thumbHtml = canPreview && isImage(d.names[0])
+      ? `<img class="op-transfer-thumb" src="${escapeHtml(`/api/received/file?path=${encodeURIComponent(savedPath)}`)}" alt="${escapeHtml(d.names[0])}" loading="lazy" />`
+      : `<div class="op-transfer-icon">${icon(d.isReceive ? 'download' : 'upload', 16, 2)}</div>`;
+    const actionHtml = canPreview
+      ? `<button class="op-btn-secondary op-btn-sm btn-preview-transfer" data-path="${escapeHtml(savedPath)}" data-name="${escapeHtml(d.names[0])}" data-size="${escapeHtml(String(t.totalBytes || 0))}">${isImage(d.names[0]) || isVideo(d.names[0]) ? 'Preview' : 'Open'}</button>`
+      : `<span class="op-status-chip ${d.stateClass}">${escapeHtml(d.label)}</span>`;
+    return `
+      <div class="op-transfer-row ${d.stateClass}" data-id="${escapeHtml(String(t.id || ''))}" data-path="${escapeHtml(savedPath)}" data-name="${escapeHtml(d.names[0])}" data-size="${escapeHtml(String(t.totalBytes || 0))}">
+        ${thumbHtml}
+        <div class="op-transfer-main">
+          <div class="op-transfer-top">
+            <span class="op-transfer-name" title="${escapeHtml(d.names.join(', '))}">${escapeHtml(d.title)}</span>
+            ${actionHtml}
+          </div>
+          ${d.isDone ? '' : `<div class="op-progress"><div class="op-progress-fill" style="width: ${d.pct}%;"></div></div>`}
+          <div class="op-transfer-meta">${d.metaHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindTransferRowHandlers(container) {
+    container.querySelectorAll('.btn-preview-transfer').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const filePath = btn.dataset.path;
+        const fileName = btn.dataset.name;
+        const fileSize = Number(btn.dataset.size || 0);
+        if (isImage(fileName) || isVideo(fileName)) {
+          openLocalPreview({ path: filePath, name: fileName, size: fileSize });
+        } else if (window.electronAPI && typeof window.electronAPI.showInFolder === 'function') {
+          await window.electronAPI.showInFolder(filePath);
+        } else {
+          await fetch('/api/open-file', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filePath })
+          });
+        }
+      });
+    });
+  }
+
+  function renderTransfersList() {
+    const list = document.getElementById('transfers-list');
+    const badge = document.getElementById('transfers-badge');
+    if (badge) badge.textContent = String(lastTransfers.length);
+    if (!list) return;
+    if (lastTransfers.length === 0) {
+      list.innerHTML = `
+        <div class="op-empty-card">
+          ${icon('transfers', 36, 1.7)}
+          <h3>No transfers yet</h3>
+          <p>Files you send or receive show up here with live progress.</p>
+        </div>
+      `;
+      return;
+    }
+    list.innerHTML = `<div class="op-transfer-list">${lastTransfers.map(renderTransferRowHtml).join('')}</div>`;
+    bindTransferRowHandlers(list);
+    applyLocalSearchFilter();
+  }
+
+  function upsertTransferInUI(transfer) {
+    if (!transfer || !transfer.id) {
+      loadTransfers();
+      return;
+    }
+    const idx = lastTransfers.findIndex((t) => String(t.id) === String(transfer.id));
+    if (idx >= 0) lastTransfers[idx] = transfer;
+    else {
+      lastTransfers.unshift(transfer);
+      if (lastTransfers.length > 100) lastTransfers.length = 100;
+    }
+
+    const badge = document.getElementById('transfers-badge');
+    if (badge) badge.textContent = String(lastTransfers.length);
+
+    if (currentView !== 'transfers') return;
+    const list = document.getElementById('transfers-list');
+    if (!list) return;
+    const existingRow = Array.from(list.querySelectorAll('.op-transfer-row')).find((el) => el.dataset.id === String(transfer.id));
+    const d = computeTransferDisplay(transfer);
+    if (existingRow && d.isActive && existingRow.classList.contains('is-active')) {
+      const fill = existingRow.querySelector('.op-progress-fill');
+      if (fill) fill.style.width = `${d.pct}%`;
+      const chip = existingRow.querySelector('.op-status-chip');
+      if (chip) chip.textContent = d.label;
+      const meta = existingRow.querySelector('.op-transfer-meta');
+      if (meta) meta.innerHTML = d.metaHtml;
+      return;
+    }
+    renderTransfersList();
+  }
+
   async function loadTransfers() {
     try {
       const res = await fetch('/api/transfers');
       const transfers = await res.json();
-      const list = document.getElementById('transfers-list');
-      const badge = document.getElementById('transfers-badge');
-      if (badge) badge.textContent = transfers.length;
-
-      if (!list) return;
-      if (transfers.length === 0) {
-        list.innerHTML = `
-          <div class="op-empty-card">
-            ${icon('transfers', 36, 1.7)}
-            <h3>No transfers yet</h3>
-            <p>Files you send or receive show up here with live progress.</p>
-          </div>
-        `;
-        return;
-      }
-
-      const rows = transfers.map((t) => {
-        const status = String(t.status || '');
-        const isDone = status === 'completed';
-        const isFailed = status === 'failed' || status === 'rejected' || status === 'cancelled';
-        const isActive = !isDone && !isFailed;
-        const isReceive = t.direction === 'receive' || String(t.id || '').startsWith('pull-');
-        const pct = Math.max(0, Math.min(100, Math.round(Number(t.progress) || 0)));
-        const names = Array.isArray(t.files) && t.files.length > 0 ? t.files : ['File'];
-        const title = names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0];
-        let label;
-        if (isDone) label = isReceive ? 'Received' : 'Sent';
-        else if (isFailed) label = status === 'failed' ? 'Failed' : status.charAt(0).toUpperCase() + status.slice(1);
-        else if (status === 'connecting' || status === 'queued' || status === 'pending') label = 'Waiting';
-        else label = `${pct}%`;
-        const stateClass = isDone ? 'is-done' : isFailed ? 'is-failed' : 'is-active';
-        const speed = isActive && Number(t.speed) > 0 ? `<span class="op-meta-sep">·</span><span>${formatBytes(Number(t.speed))}/s</span>` : '';
-        const sizes = isDone
-          ? formatBytes(Number(t.totalBytes) || 0)
-          : `${formatBytes(Number(t.bytesTransferred) || 0)} of ${formatBytes(Number(t.totalBytes) || 0)}`;
-        const savedPath = t.savedPath || '';
-        const canPreview = isDone && Boolean(savedPath);
-        const thumbHtml = canPreview && isImage(names[0])
-          ? `<img class="op-transfer-thumb" src="${escapeHtml(`/api/received/file?path=${encodeURIComponent(savedPath)}`)}" alt="${escapeHtml(names[0])}" loading="lazy" />`
-          : `<div class="op-transfer-icon">${icon(isReceive ? 'download' : 'upload', 16, 2)}</div>`;
-        const actionHtml = canPreview
-          ? `<button class="op-btn-secondary op-btn-sm btn-preview-transfer" data-path="${escapeHtml(savedPath)}" data-name="${escapeHtml(names[0])}" data-size="${escapeHtml(String(t.totalBytes || 0))}">${isImage(names[0]) || isVideo(names[0]) ? 'Preview' : 'Open'}</button>`
-          : `<span class="op-status-chip ${stateClass}">${escapeHtml(label)}</span>`;
-        return `
-          <div class="op-transfer-row ${stateClass}">
-            ${thumbHtml}
-            <div class="op-transfer-main">
-              <div class="op-transfer-top">
-                <span class="op-transfer-name" title="${escapeHtml(names.join(', '))}">${escapeHtml(title)}</span>
-                ${actionHtml}
-              </div>
-              ${isDone ? '' : `<div class="op-progress"><div class="op-progress-fill" style="width: ${pct}%;"></div></div>`}
-              <div class="op-transfer-meta">
-                <span>${isReceive ? 'From' : 'To'} ${escapeHtml(t.peer || 'device')}</span>
-                <span class="op-meta-sep">·</span>
-                <span>${sizes}</span>
-                ${speed}
-                <span class="op-meta-end">${escapeHtml(formatRelativeTime(t.startTime))}</span>
-              </div>
-            </div>
-          </div>
-        `;
-      }).join('');
-      list.innerHTML = `<div class="op-transfer-list">${rows}</div>`;
-
-      list.querySelectorAll('.btn-preview-transfer').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const filePath = btn.dataset.path;
-          const fileName = btn.dataset.name;
-          const fileSize = Number(btn.dataset.size || 0);
-          if (isImage(fileName) || isVideo(fileName)) {
-            openLocalPreview({ path: filePath, name: fileName, size: fileSize });
-          } else if (window.electronAPI && typeof window.electronAPI.showInFolder === 'function') {
-            await window.electronAPI.showInFolder(filePath);
-          } else {
-            await fetch('/api/open-file', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ filePath })
-            });
-          }
-        });
-      });
+      lastTransfers = Array.isArray(transfers) ? transfers : [];
+      renderTransfersList();
     } catch (err) {
       console.warn('Failed to load transfers:', err);
     }
@@ -1606,6 +1681,7 @@
     try {
       const res = await fetch('/api/received');
       const files = await res.json();
+      lastReceivedFiles = Array.isArray(files) ? files : [];
       const grid = document.getElementById('received-list');
       if (!grid) return;
 
@@ -1626,7 +1702,7 @@
           : `<div class="op-file-tile">${icon(fileKindIcon(f.name), 16, 1.9)}</div>`;
         const canPreviewMedia = isImage(f.name) || isVideo(f.name);
         return `
-          <div class="op-received-row">
+          <div class="op-received-row" data-path="${escapeHtml(f.path)}" data-name="${escapeHtml(f.name)}" data-size="${escapeHtml(String(f.size || 0))}">
             ${previewTile}
             <div class="op-received-info">
               <div class="op-received-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
@@ -1648,6 +1724,7 @@
         });
       });
 
+      applyLocalSearchFilter();
       grid.querySelectorAll('.btn-open-rcvd-file').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const filePath = btn.dataset.path;
@@ -1722,6 +1799,7 @@
 
     const peersEl = document.getElementById('telem-peers');
     if (peersEl) peersEl.textContent = String(peers.length);
+    applyLocalSearchFilter();
   }
 
   // ========================================================
@@ -1729,20 +1807,24 @@
   // ========================================================
 
   function selectPeer(peer) {
-    selectedPeer = peer;
+    selectedPeer = peer || null;
     const box = document.getElementById('selected-peer-box');
     if (box) {
-      box.innerHTML = `
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <div>
-            <strong style="font-size: 14px;">${getPlatformIcon(peer.platform)} ${escapeHtml(peer.displayName)}</strong>
-            <p style="font-size: 11.5px; color: var(--text-muted);">${escapeHtml(peer.address)}:${escapeHtml(String(peer.port || 53318))}</p>
+      if (!selectedPeer) {
+        box.innerHTML = '<p style="font-size: 12.5px; color: var(--text-muted);">Select a device below to start sending files.</p>';
+      } else {
+        box.innerHTML = `
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <strong style="font-size: 14px;">${getPlatformIcon(selectedPeer.platform)} ${escapeHtml(selectedPeer.displayName)}</strong>
+              <p style="font-size: 11.5px; color: var(--text-muted);">${escapeHtml(selectedPeer.address)}:${escapeHtml(String(selectedPeer.port || 53318))}</p>
+            </div>
+            <button class="op-btn-secondary op-btn-sm" id="btn-change-peer">Change</button>
           </div>
-          <button class="op-btn-secondary op-btn-sm" id="btn-change-peer">Change</button>
-        </div>
-      `;
-      const btnChange = document.getElementById('btn-change-peer');
-      if (btnChange) btnChange.addEventListener('click', () => selectPeer(null));
+        `;
+        const btnChange = document.getElementById('btn-change-peer');
+        if (btnChange) btnChange.addEventListener('click', () => selectPeer(null));
+      }
     }
     updateSendButtonState();
   }
@@ -1824,7 +1906,7 @@
     }
 
     listEl.innerHTML = stagedFiles.map((f, idx) => `
-      <li class="staged-item">
+      <li class="staged-item" data-idx="${idx}">
         <span class="op-file-tile">${icon(fileKindIcon(f.name), 15, 1.9)}</span>
         <span class="staged-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
         <span class="staged-size">${formatBytes(f.size)}</span>
@@ -1848,10 +1930,14 @@
       if (!selectedPeer || stagedFiles.length === 0) return;
       btnSendFiles.disabled = true;
       btnSendFiles.textContent = 'Sending…';
-      await sendFilesDirectlyToPeer(selectedPeer, stagedFiles);
-      stagedFiles = [];
-      renderStagedFiles();
-      btnSendFiles.textContent = 'Send';
+      try {
+        await sendFilesDirectlyToPeer(selectedPeer, stagedFiles);
+        stagedFiles = [];
+        renderStagedFiles();
+      } finally {
+        btnSendFiles.textContent = 'Send';
+        updateSendButtonState();
+      }
     });
   }
 
@@ -1888,12 +1974,13 @@
       }
       if (!list) return;
       const devices = Array.isArray(data.devices) ? data.devices : [];
+      lastPairedDevices = devices;
       if (devices.length === 0) {
         list.innerHTML = '<p class="op-empty-text">No paired devices yet. Phones you connect show up here.</p>';
         return;
       }
       list.innerHTML = devices.map((d) => `
-        <div class="op-paired-row">
+        <div class="op-paired-row" data-id="${escapeHtml(d.id)}" data-name="${escapeHtml(d.displayName || 'Unnamed device')}">
           <div class="op-file-tile">${getPlatformIcon(d.platform)}</div>
           <div class="op-received-info">
             <div class="op-received-name">${escapeHtml(d.displayName || 'Unnamed device')}</div>
@@ -2443,8 +2530,15 @@
       }
     });
     sse.addEventListener('peer_found', () => loadPeers());
+    sse.addEventListener('peer_lost', () => loadPeers());
     sse.addEventListener('scan_state', () => loadPeers());
-    sse.addEventListener('transfer_update', () => loadTransfers());
+    sse.addEventListener('transfer_update', (e) => {
+      try {
+        upsertTransferInUI(JSON.parse(e.data));
+      } catch (_err) {
+        loadTransfers();
+      }
+    });
     sse.addEventListener('received_updated', () => {
       loadReceivedFiles();
       loadTransfers();
@@ -2521,6 +2615,29 @@
   // ========================================================
 
   const globalSearchInput = document.getElementById('op-global-search');
+
+  function applyLocalSearchFilter() {
+    const q = globalSearchInput ? globalSearchInput.value.trim().toLowerCase() : '';
+    if (currentView === 'transfers') {
+      const list = document.getElementById('transfers-list');
+      if (list) {
+        list.querySelectorAll('.op-transfer-row').forEach((item) => {
+          item.style.display = !q || item.textContent.toLowerCase().includes(q) ? 'flex' : 'none';
+        });
+      }
+    } else if (currentView === 'received') {
+      const grid = document.getElementById('received-list');
+      if (grid) {
+        grid.querySelectorAll('.op-received-row').forEach((item) => {
+          item.style.display = !q || item.textContent.toLowerCase().includes(q) ? 'flex' : 'none';
+        });
+      }
+    } else if (currentView === 'radar' || currentView === 'share') {
+      document.querySelectorAll('.recipient-chip, .radar-blip').forEach((c) => {
+        c.style.display = !q || c.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    }
+  }
   let searchDebounceTimer = null;
 
   if (globalSearchInput) {
@@ -2535,6 +2652,8 @@
             loadTransfers();
           } else if (currentView === 'received') {
             loadReceivedFiles();
+          } else {
+            applyLocalSearchFilter();
           }
           return;
         }
@@ -2566,30 +2685,8 @@
           } catch (err) {
             console.error('Remote search error:', err);
           }
-        } else if (currentView === 'transfers') {
-          const list = document.getElementById('transfers-list');
-          if (list) {
-            const items = list.querySelectorAll('.op-transfer-card');
-            items.forEach((item) => {
-              const text = item.textContent.toLowerCase();
-              item.style.display = text.includes(q.toLowerCase()) ? 'flex' : 'none';
-            });
-          }
-        } else if (currentView === 'received') {
-          const grid = document.getElementById('received-files-grid');
-          if (grid) {
-            const items = grid.querySelectorAll('.op-received-card');
-            items.forEach((item) => {
-              const text = item.textContent.toLowerCase();
-              item.style.display = text.includes(q.toLowerCase()) ? 'flex' : 'none';
-            });
-          }
-        } else if (currentView === 'radar' || currentView === 'share') {
-          const chips = document.querySelectorAll('.recipient-chip, .radar-peer-card');
-          chips.forEach((c) => {
-            const text = c.textContent.toLowerCase();
-            c.style.display = text.includes(q.toLowerCase()) ? '' : 'none';
-          });
+        } else {
+          applyLocalSearchFilter();
         }
       }, 300);
     });
@@ -2611,6 +2708,1074 @@
       }
     });
   }
+
+  // ========================================================
+  // UNIVERSAL RIGHT-CLICK CONTEXT MENU
+  // ========================================================
+
+  const contextMenuEl = document.getElementById('op-context-menu');
+
+  function isContextMenuOpen() {
+    return Boolean(contextMenuEl && contextMenuEl.style.display !== 'none');
+  }
+
+  function closeContextMenu() {
+    if (!contextMenuEl) return;
+    contextMenuEl.style.display = 'none';
+    contextMenuEl.setAttribute('aria-hidden', 'true');
+    contextMenuEl.innerHTML = '';
+  }
+
+  async function copyTextToClipboard(text, successMessage = 'Copied to clipboard') {
+    const value = String(text ?? '');
+    if (!value) return false;
+    try {
+      if (window.electronAPI && typeof window.electronAPI.writeClipboardText === 'function') {
+        await window.electronAPI.writeClipboardText(value);
+      } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+      showToast(successMessage, 'success');
+      return true;
+    } catch (err) {
+      showToast(`Couldn't copy: ${err.message}`, 'error');
+      return false;
+    }
+  }
+
+  async function readClipboardTextSafe() {
+    if (window.electronAPI && typeof window.electronAPI.readClipboardText === 'function') {
+      return window.electronAPI.readClipboardText();
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      return navigator.clipboard.readText();
+    }
+    throw new Error('Clipboard read unavailable');
+  }
+
+  async function fetchImageAsPngBlob(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (typeof createImageBitmap !== 'function') {
+      throw new Error('Image bitmap conversion unavailable');
+    }
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable');
+      ctx.drawImage(bitmap, 0, 0);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((png) => (png ? resolve(png) : reject(new Error('PNG encode failed'))), 'image/png');
+      });
+    } finally {
+      if (typeof bitmap.close === 'function') bitmap.close();
+    }
+  }
+
+  async function copyImageToClipboard(primaryUrl, label, fallbackUrl = '') {
+    if (typeof ClipboardItem !== 'function' || !navigator.clipboard || typeof navigator.clipboard.write !== 'function') {
+      showToast('Image clipboard is not supported in this window', 'warning');
+      return false;
+    }
+    try {
+      let pngBlob;
+      try {
+        pngBlob = await fetchImageAsPngBlob(primaryUrl);
+      } catch (primaryErr) {
+        if (!fallbackUrl) throw primaryErr;
+        pngBlob = await fetchImageAsPngBlob(fallbackUrl);
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      showToast(`Copied image "${label}"`, 'success');
+      return true;
+    } catch (err) {
+      showToast(`Couldn't copy image: ${err.message}`, 'error');
+      return false;
+    }
+  }
+
+  async function openLocalFile(filePath) {
+    if (!filePath) return;
+    try {
+      if (window.electronAPI && typeof window.electronAPI.openItem === 'function') {
+        const res = await window.electronAPI.openItem(filePath);
+        if (res) throw new Error(String(res));
+        return;
+      }
+      await revealLocalFile(filePath);
+    } catch (err) {
+      showToast(`Couldn't open file: ${err.message}`, 'error');
+    }
+  }
+
+  async function revealLocalFile(filePath) {
+    if (!filePath) return;
+    try {
+      if (window.electronAPI && typeof window.electronAPI.showInFolder === 'function') {
+        const ok = await window.electronAPI.showInFolder(filePath);
+        if (!ok) throw new Error('File not found in Downloads/LocalShare');
+        return;
+      }
+      const res = await fetch('/api/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      showToast(`Couldn't locate file: ${err.message}`, 'error');
+    }
+  }
+
+  async function duplicateRemoteItem(itemPath, itemName) {
+    const ok = await remoteFsAction('/api/remote-fs/copy', { sourcePath: itemPath });
+    if (ok) {
+      showToast(`Duplicated "${itemName}" on phone`, 'success');
+      loadCategory(activeCategory);
+    }
+  }
+
+  async function deleteRemoteItems(paths, label) {
+    const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+    if (list.length === 0) return;
+    const confirmed = await showConfirmModal({
+      title: list.length === 1 ? 'Delete Remote Item' : 'Delete Selected Files',
+      message: list.length === 1
+        ? `Delete "${label}" from phone?`
+        : `Delete ${list.length} selected file(s) from phone?`,
+      confirmLabel: list.length === 1 ? 'Delete' : 'Delete All',
+      danger: true
+    });
+    if (!confirmed) return;
+    const deleted = [];
+    for (const p of list) {
+      const ok = await remoteFsAction('/api/remote-fs/delete', { path: p });
+      if (ok) deleted.push(p);
+    }
+    if (deleted.length > 0) {
+      showToast(deleted.length === 1 ? `Deleted "${label}"` : `Deleted ${deleted.length} file(s)`, 'info');
+      removeDeletedPathsFromUI(deleted);
+    }
+  }
+
+  async function deleteReceivedFile(filePath, fileName) {
+    const confirmed = await showConfirmModal({
+      title: 'Delete Received File',
+      message: `Delete "${fileName}" from this PC?`,
+      confirmLabel: 'Delete',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      const res = await fetch('/api/received/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: filePath })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Deleted "${fileName}"`, 'info');
+      loadReceivedFiles();
+    } catch (err) {
+      showToast(`Delete failed: ${err.message}`, 'error');
+    }
+  }
+
+  async function sendReceivedFileToPeer(filePath, fileName, peer) {
+    if (!peer) {
+      showToast('Connect or discover a device first', 'warning');
+      return;
+    }
+    try {
+      const res = await fetch('/api/received/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ peer, path: filePath })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Sending "${fileName}" to ${peer.displayName || peer.address}`, 'info');
+      switchView('transfers');
+    } catch (err) {
+      showToast(`Couldn't start transfer: ${err.message}`, 'error');
+    }
+  }
+
+  async function forgetPairedDeviceById(deviceId, deviceName) {
+    const ok = await showConfirmModal({
+      title: `Forget ${deviceName}?`,
+      message: 'It will need your approval, or the pairing code, to connect again.',
+      confirmLabel: 'Forget',
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      const r = await fetch('/api/paired-devices/forget', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: deviceId })
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      showToast(`Forgot ${deviceName}`, 'info');
+    } catch (err) {
+      showToast(`Couldn't forget the device: ${err.message}`, 'error');
+    }
+    loadPairedDevices();
+  }
+
+  async function pushClipboardTextToPeer(text, peer) {
+    if (!text) return false;
+    if (!peer) {
+      showToast('Connect a device first to send clipboard text', 'warning');
+      return false;
+    }
+    try {
+      const res = await fetch('/api/remote-clipboard/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: peer.address, port: peer.port || 53318, text })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      showToast('Sent text to phone clipboard', 'success');
+      return true;
+    } catch (err) {
+      showToast(`Failed to send clipboard: ${err.message}`, 'error');
+      return false;
+    }
+  }
+
+  function showContextMenu(x, y, entries, headerLabel = '') {
+    if (!contextMenuEl) return;
+    const validEntries = (entries || []).filter((entry, idx, arr) => {
+      if (!entry) return false;
+      if (entry.type === 'separator') {
+        const prev = arr[idx - 1];
+        return idx > 0 && idx < arr.length - 1 && prev && prev.type !== 'separator';
+      }
+      return true;
+    });
+    if (validEntries.length === 0) {
+      closeContextMenu();
+      return;
+    }
+
+    contextMenuEl.innerHTML = '';
+    if (headerLabel) {
+      const hdr = document.createElement('div');
+      hdr.className = 'op-ctx-header';
+      hdr.textContent = headerLabel;
+      hdr.title = headerLabel;
+      contextMenuEl.appendChild(hdr);
+    }
+
+    validEntries.forEach((entry) => {
+      if (entry.type === 'separator') {
+        const sep = document.createElement('div');
+        sep.className = 'op-ctx-separator';
+        sep.setAttribute('role', 'separator');
+        contextMenuEl.appendChild(sep);
+        return;
+      }
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `op-ctx-item${entry.danger ? ' is-danger' : ''}`;
+      btn.setAttribute('role', 'menuitem');
+      if (entry.disabled) btn.disabled = true;
+
+      const iconWrap = entry.icon ? icon(entry.icon, 14, 2) : '';
+      const hintHtml = entry.hint ? `<span class="op-ctx-item-hint">${escapeHtml(entry.hint)}</span>` : '';
+      btn.innerHTML = `${iconWrap}<span class="op-ctx-item-label">${escapeHtml(entry.label)}</span>${hintHtml}`;
+
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeContextMenu();
+        if (typeof entry.action === 'function') {
+          Promise.resolve(entry.action()).catch((err) => {
+            showToast(err && err.message ? err.message : 'Action failed', 'error');
+          });
+        }
+      });
+
+      contextMenuEl.appendChild(btn);
+    });
+
+    contextMenuEl.style.visibility = 'hidden';
+    contextMenuEl.style.display = 'flex';
+    contextMenuEl.setAttribute('aria-hidden', 'false');
+
+    const pad = 8;
+    const width = contextMenuEl.offsetWidth || 220;
+    const height = contextMenuEl.offsetHeight || 200;
+    const left = Math.max(pad, Math.min(x, window.innerWidth - width - pad));
+    const top = Math.max(pad, Math.min(y, window.innerHeight - height - pad));
+
+    contextMenuEl.style.left = `${left}px`;
+    contextMenuEl.style.top = `${top}px`;
+    contextMenuEl.style.visibility = 'visible';
+    contextMenuEl.focus({ preventScroll: true });
+  }
+
+  function buildEditableInputMenu(inputEl) {
+    const isReadOnly = inputEl.readOnly || inputEl.disabled;
+    const start = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : 0;
+    const end = typeof inputEl.selectionEnd === 'number' ? inputEl.selectionEnd : 0;
+    const selected = inputEl.value.slice(start, end);
+    const hasSelection = selected.length > 0;
+    return [
+      {
+        label: 'Cut',
+        icon: 'cut',
+        hint: 'Ctrl+X',
+        disabled: isReadOnly || !hasSelection,
+        action: async () => {
+          await copyTextToClipboard(selected, 'Cut to clipboard');
+          inputEl.setRangeText('', start, end, 'end');
+          inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+          inputEl.focus();
+        }
+      },
+      {
+        label: 'Copy',
+        icon: 'copy',
+        hint: 'Ctrl+C',
+        disabled: !hasSelection,
+        action: () => copyTextToClipboard(selected, 'Copied text')
+      },
+      {
+        label: 'Paste',
+        icon: 'paste',
+        hint: 'Ctrl+V',
+        disabled: isReadOnly,
+        action: async () => {
+          const text = await readClipboardTextSafe();
+          if (!text) return;
+          const s = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : inputEl.value.length;
+          const e = typeof inputEl.selectionEnd === 'number' ? inputEl.selectionEnd : inputEl.value.length;
+          inputEl.setRangeText(text, s, e, 'end');
+          inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+          inputEl.focus();
+        }
+      },
+      { type: 'separator' },
+      {
+        label: 'Select all',
+        icon: 'check',
+        hint: 'Ctrl+A',
+        disabled: !inputEl.value,
+        action: () => {
+          inputEl.focus();
+          inputEl.select();
+        }
+      }
+    ];
+  }
+
+  function buildRemoteFileCardMenu(card) {
+    const peer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
+    const itemPath = card.dataset.path || '';
+    const itemName = card.dataset.name || 'Item';
+    const itemSize = Number(card.dataset.size || 0);
+    const isDir = card.dataset.isDir === '1';
+    const itemObj = galleryItems.find((i) => (i.path || i.name) === itemPath) || {
+      path: itemPath,
+      name: itemName,
+      size: itemSize,
+      isDirectory: isDir
+    };
+
+    if (!isDir && selectedFilePaths.size > 1 && selectedFilePaths.has(itemPath)) {
+      const selectedPaths = Array.from(selectedFilePaths);
+      const selectedObjs = selectedPaths.map((p) => galleryItems.find((i) => (i.path || i.name) === p) || {
+        path: p,
+        name: p.split(/[\\/]/).pop() || p,
+        size: 0
+      });
+      return {
+        header: `${selectedPaths.length} files selected`,
+        entries: [
+          {
+            label: `Download ${selectedPaths.length} selected`,
+            icon: 'download',
+            action: () => runWithConcurrency(selectedObjs, 3, (entry) => pullRemoteFile(entry.path, entry.name, entry.size))
+          },
+          {
+            label: 'Copy selected names',
+            icon: 'copy',
+            action: () => copyTextToClipboard(
+              selectedObjs.map((o) => o.name).join('\n'),
+              `Copied ${selectedObjs.length} file names`
+            )
+          },
+          {
+            label: 'Copy selected paths',
+            icon: 'copy',
+            action: () => copyTextToClipboard(
+              selectedPaths.join('\n'),
+              `Copied ${selectedPaths.length} file paths`
+            )
+          },
+          { type: 'separator' },
+          {
+            label: 'Clear selection',
+            icon: 'close',
+            action: () => {
+              selectedFilePaths.clear();
+              document.querySelectorAll('.op-file-card.selected').forEach((el) => {
+                setCardSelectionState(el, false);
+              });
+              updateBatchActionBar();
+            }
+          },
+          {
+            label: `Delete ${selectedPaths.length} selected`,
+            icon: 'trash',
+            danger: true,
+            action: () => deleteRemoteItems(selectedPaths, `${selectedPaths.length} files`)
+          }
+        ]
+      };
+    }
+
+    if (isDir) {
+      return {
+        header: itemName,
+        entries: [
+          {
+            label: 'Open folder',
+            icon: 'folder',
+            action: () => loadRemoteDirectory(itemPath)
+          },
+          { type: 'separator' },
+          {
+            label: 'Copy folder name',
+            icon: 'copy',
+            action: () => copyTextToClipboard(itemName, `Copied "${itemName}"`)
+          },
+          {
+            label: 'Copy phone path',
+            icon: 'copy',
+            action: () => copyTextToClipboard(itemPath, 'Copied phone path')
+          },
+          {
+            label: 'Duplicate on phone',
+            icon: 'paste',
+            action: () => duplicateRemoteItem(itemPath, itemName)
+          },
+          { type: 'separator' },
+          {
+            label: 'Delete from phone',
+            icon: 'trash',
+            danger: true,
+            action: () => deleteRemoteItems([itemPath], itemName)
+          }
+        ]
+      };
+    }
+
+    const canPreview = isImage(itemName, itemObj.mimeType) || isVideo(itemName, itemObj.mimeType);
+    const isImg = isImage(itemName, itemObj.mimeType);
+    const isSelected = selectedFilePaths.has(itemPath);
+    const streamUrl = peer
+      ? `/api/remote-fs/stream?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&path=${encodeURIComponent(itemPath)}`
+      : '';
+    const thumbUrl = peer
+      ? `/api/remote-fs/thumbnail?ip=${encodeURIComponent(peer.address)}&port=${peer.port || 53318}&path=${encodeURIComponent(itemPath)}`
+      : '';
+
+    return {
+      header: itemName,
+      entries: [
+        canPreview ? {
+          label: 'Preview',
+          icon: 'eye',
+          action: () => {
+            if (peer) openLightbox(itemObj, peer);
+          }
+        } : null,
+        {
+          label: 'Download to PC',
+          icon: 'download',
+          action: () => pullRemoteFile(itemPath, itemName, itemSize)
+        },
+        {
+          label: isSelected ? 'Deselect' : 'Select',
+          icon: 'check',
+          action: () => {
+            setCardSelectionState(card, !isSelected);
+            updateBatchActionBar();
+          }
+        },
+        { type: 'separator' },
+        isImg && peer ? {
+          label: 'Copy image',
+          icon: 'image',
+          action: () => copyImageToClipboard(streamUrl, itemName, thumbUrl)
+        } : null,
+        {
+          label: 'Copy file name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(itemName, `Copied "${itemName}"`)
+        },
+        {
+          label: 'Copy phone path',
+          icon: 'copy',
+          action: () => copyTextToClipboard(itemPath, 'Copied phone path')
+        },
+        {
+          label: 'Duplicate on phone',
+          icon: 'paste',
+          action: () => duplicateRemoteItem(itemPath, itemName)
+        },
+        { type: 'separator' },
+        {
+          label: 'Delete from phone',
+          icon: 'trash',
+          danger: true,
+          action: () => deleteRemoteItems([itemPath], itemName)
+        }
+      ]
+    };
+  }
+
+  function buildReceivedRowMenu(row) {
+    const filePath = row.dataset.path || '';
+    const fileName = row.dataset.name || 'File';
+    const fileSize = Number(row.dataset.size || 0);
+    const matched = lastReceivedFiles.find((f) => f.path === filePath) || { path: filePath, name: fileName, size: fileSize };
+    const canPreview = isImage(matched.name) || isVideo(matched.name);
+    const isImg = isImage(matched.name);
+    const targetPeer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
+    const localUrl = `/api/received/file?path=${encodeURIComponent(matched.path)}`;
+
+    return {
+      header: matched.name,
+      entries: [
+        {
+          label: 'Open',
+          icon: 'open',
+          action: () => openLocalFile(matched.path)
+        },
+        canPreview ? {
+          label: 'Preview',
+          icon: 'eye',
+          action: () => openLocalPreview(matched)
+        } : null,
+        {
+          label: 'Show in folder',
+          icon: 'folder',
+          action: () => revealLocalFile(matched.path)
+        },
+        targetPeer ? {
+          label: `Send to ${targetPeer.displayName || 'device'}`,
+          icon: 'share',
+          action: () => sendReceivedFileToPeer(matched.path, matched.name, targetPeer)
+        } : null,
+        { type: 'separator' },
+        isImg ? {
+          label: 'Copy image',
+          icon: 'image',
+          action: () => copyImageToClipboard(localUrl, matched.name)
+        } : null,
+        {
+          label: 'Copy file name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(matched.name, `Copied "${matched.name}"`)
+        },
+        {
+          label: 'Copy file path',
+          icon: 'copy',
+          action: () => copyTextToClipboard(matched.path, 'Copied file path')
+        },
+        { type: 'separator' },
+        {
+          label: 'Delete from PC',
+          icon: 'trash',
+          danger: true,
+          action: () => deleteReceivedFile(matched.path, matched.name)
+        }
+      ]
+    };
+  }
+
+  function buildTransferRowMenu(row) {
+    const id = row.dataset.id || '';
+    const transfer = lastTransfers.find((t) => String(t.id || '') === id);
+    const savedPath = (transfer && transfer.savedPath) || row.dataset.path || '';
+    const names = transfer && Array.isArray(transfer.files) && transfer.files.length > 0
+      ? transfer.files
+      : [row.dataset.name || 'Transfer'];
+    const primaryName = names[0];
+    const totalBytes = transfer ? Number(transfer.totalBytes || 0) : Number(row.dataset.size || 0);
+    const isDone = transfer ? transfer.status === 'completed' : row.classList.contains('is-done');
+    const hasLocalFile = isDone && Boolean(savedPath);
+    const canPreview = hasLocalFile && (isImage(primaryName) || isVideo(primaryName));
+    const isImg = hasLocalFile && isImage(primaryName);
+    const summaryText = transfer
+      ? `${names.join(', ')} (${formatBytes(totalBytes)}) — ${transfer.status || 'unknown'} ${transfer.direction === 'receive' ? 'from' : 'to'} ${transfer.peer || 'device'}`
+      : primaryName;
+
+    return {
+      header: names.length > 1 ? `${primaryName} +${names.length - 1}` : primaryName,
+      entries: [
+        hasLocalFile ? {
+          label: 'Open',
+          icon: 'open',
+          action: () => openLocalFile(savedPath)
+        } : null,
+        canPreview ? {
+          label: 'Preview',
+          icon: 'eye',
+          action: () => openLocalPreview({ path: savedPath, name: primaryName, size: totalBytes })
+        } : null,
+        hasLocalFile ? {
+          label: 'Show in folder',
+          icon: 'folder',
+          action: () => revealLocalFile(savedPath)
+        } : null,
+        hasLocalFile ? { type: 'separator' } : null,
+        isImg ? {
+          label: 'Copy image',
+          icon: 'image',
+          action: () => copyImageToClipboard(`/api/received/file?path=${encodeURIComponent(savedPath)}`, primaryName)
+        } : null,
+        {
+          label: names.length > 1 ? 'Copy file names' : 'Copy file name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(names.join(', '), 'Copied file name(s)')
+        },
+        hasLocalFile ? {
+          label: 'Copy file path',
+          icon: 'copy',
+          action: () => copyTextToClipboard(savedPath, 'Copied file path')
+        } : null,
+        {
+          label: 'Copy transfer details',
+          icon: 'copy',
+          action: () => copyTextToClipboard(summaryText, 'Copied transfer details')
+        }
+      ]
+    };
+  }
+
+  function buildPeerMenu(deviceId) {
+    const peer = peers.find((p) => p.deviceId === deviceId);
+    if (!peer) return null;
+    const isConnected = Boolean(connectedLivePeer && connectedLivePeer.deviceId === peer.deviceId);
+    const addr = `${peer.address}:${peer.port || 53318}`;
+    return {
+      header: peer.displayName || addr,
+      entries: [
+        isConnected ? {
+          label: 'Disconnect',
+          icon: 'power',
+          danger: true,
+          action: () => disconnectPeerLive()
+        } : {
+          label: 'Connect',
+          icon: 'radar',
+          action: () => connectToPeerLive(peer)
+        },
+        {
+          label: 'Browse files',
+          icon: 'folder',
+          action: async () => {
+            if (!isConnected) await connectToPeerLive(peer);
+            else switchView('files');
+          }
+        },
+        {
+          label: 'Send files',
+          icon: 'share',
+          action: () => {
+            selectPeer(peer);
+            switchView('share');
+          }
+        },
+        { type: 'separator' },
+        {
+          label: 'Copy device name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(peer.displayName || '', 'Copied device name')
+        },
+        {
+          label: 'Copy IP & port',
+          icon: 'copy',
+          action: () => copyTextToClipboard(addr, `Copied ${addr}`)
+        },
+        peer.deviceId ? {
+          label: 'Copy device ID',
+          icon: 'copy',
+          action: () => copyTextToClipboard(peer.deviceId, 'Copied device ID')
+        } : null
+      ]
+    };
+  }
+
+  function buildPairedDeviceMenu(row) {
+    const id = row.dataset.id || '';
+    const device = lastPairedDevices.find((d) => d.id === id);
+    const name = (device && device.displayName) || row.dataset.name || 'Paired device';
+    return {
+      header: name,
+      entries: [
+        {
+          label: 'Copy device name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(name, 'Copied device name')
+        },
+        id ? {
+          label: 'Copy device ID',
+          icon: 'copy',
+          action: () => copyTextToClipboard(id, 'Copied device ID')
+        } : null,
+        { type: 'separator' },
+        {
+          label: 'Forget device',
+          icon: 'trash',
+          danger: true,
+          action: () => forgetPairedDeviceById(id, name)
+        }
+      ]
+    };
+  }
+
+  function buildClipboardItemMenu(row) {
+    const idx = Number(row.dataset.index);
+    const entry = Number.isInteger(idx) ? lastClipboardHistory[idx] : null;
+    const text = entry ? String(entry.text || '') : '';
+    if (!text) return null;
+    const targetPeer = connectedLivePeer || (peers.length > 0 ? peers[0] : null);
+    return {
+      header: text.length > 36 ? `${text.slice(0, 36)}…` : text,
+      entries: [
+        {
+          label: 'Copy',
+          icon: 'copy',
+          action: () => copyTextToClipboard(text, 'Copied text')
+        },
+        {
+          label: 'Send to phone',
+          icon: 'share',
+          disabled: !targetPeer,
+          action: () => pushClipboardTextToPeer(text, targetPeer)
+        },
+        {
+          label: 'Edit in compose box',
+          icon: 'paste',
+          action: () => {
+            const box = document.getElementById('clip-send-input');
+            if (box) {
+              box.value = text;
+              box.focus();
+            }
+          }
+        }
+      ]
+    };
+  }
+
+  function buildStagedItemMenu(row) {
+    const idx = Number(row.dataset.idx);
+    const file = Number.isInteger(idx) ? stagedFiles[idx] : null;
+    if (!file) return null;
+    const filePath = file.path || (window.electronAPI && typeof window.electronAPI.getPathForFile === 'function'
+      ? window.electronAPI.getPathForFile(file)
+      : '');
+    return {
+      header: file.name || 'Staged file',
+      entries: [
+        {
+          label: 'Copy file name',
+          icon: 'copy',
+          action: () => copyTextToClipboard(file.name, `Copied "${file.name}"`)
+        },
+        filePath ? {
+          label: 'Copy file path',
+          icon: 'copy',
+          action: () => copyTextToClipboard(filePath, 'Copied file path')
+        } : null,
+        { type: 'separator' },
+        {
+          label: 'Remove from queue',
+          icon: 'trash',
+          danger: true,
+          action: () => {
+            stagedFiles.splice(idx, 1);
+            renderStagedFiles();
+          }
+        }
+      ]
+    };
+  }
+
+  function buildConnectedDeviceMenu() {
+    if (!connectedLivePeer) return null;
+    const addr = `${connectedLivePeer.address}:${connectedLivePeer.port || 53318}`;
+    return {
+      header: connectedLivePeer.displayName || addr,
+      entries: [
+        {
+          label: 'Browse files',
+          icon: 'folder',
+          action: () => switchView('files')
+        },
+        {
+          label: 'Open clipboard',
+          icon: 'paste',
+          action: () => switchView('clipboard')
+        },
+        {
+          label: 'Copy device IP & port',
+          icon: 'copy',
+          action: () => copyTextToClipboard(addr, `Copied ${addr}`)
+        },
+        { type: 'separator' },
+        {
+          label: 'Disconnect',
+          icon: 'power',
+          danger: true,
+          action: () => disconnectPeerLive()
+        }
+      ]
+    };
+  }
+
+  function buildGalleryBackgroundMenu() {
+    const galleryContainerEl = document.getElementById('op-gallery-container');
+    const isList = Boolean(galleryContainerEl && galleryContainerEl.classList.contains('op-gallery-list-view'));
+    return {
+      header: 'Phone files',
+      entries: [
+        {
+          label: 'Upload files to phone',
+          icon: 'upload',
+          action: () => {
+            const btn = document.getElementById('btn-import-files');
+            if (btn) btn.click();
+          }
+        },
+        {
+          label: 'Refresh',
+          icon: 'refresh',
+          action: () => loadCategory(activeCategory)
+        },
+        galleryItems.length > 0 ? {
+          label: selectedFilePaths.size === galleryItems.length ? 'Clear selection' : 'Select all',
+          icon: 'check',
+          action: () => {
+            const chk = document.getElementById('chk-select-all');
+            if (chk) chk.click();
+          }
+        } : null,
+        { type: 'separator' },
+        {
+          label: isList ? 'Switch to Grid view' : 'Switch to List view',
+          icon: 'folder',
+          action: () => {
+            const targetBtn = document.getElementById(isList ? 'btn-view-grid' : 'btn-view-list');
+            if (targetBtn) targetBtn.click();
+          }
+        }
+      ]
+    };
+  }
+
+  document.addEventListener('contextmenu', (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+
+    if (contextMenuEl && contextMenuEl.contains(target)) {
+      e.preventDefault();
+      return;
+    }
+
+    const inputEl = target.closest('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea');
+    if (inputEl) {
+      e.preventDefault();
+      showContextMenu(e.clientX, e.clientY, buildEditableInputMenu(inputEl));
+      return;
+    }
+
+    const fileCard = target.closest('.op-file-card');
+    if (fileCard) {
+      e.preventDefault();
+      const menu = buildRemoteFileCardMenu(fileCard);
+      showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      return;
+    }
+
+    const receivedRow = target.closest('.op-received-row');
+    if (receivedRow) {
+      e.preventDefault();
+      const menu = buildReceivedRowMenu(receivedRow);
+      showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      return;
+    }
+
+    const transferRow = target.closest('.op-transfer-row');
+    if (transferRow) {
+      e.preventDefault();
+      const menu = buildTransferRowMenu(transferRow);
+      showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      return;
+    }
+
+    const peerNode = target.closest('.op-device-card, .radar-blip, .recipient-chip');
+    if (peerNode && peerNode.dataset.deviceId) {
+      const menu = buildPeerMenu(peerNode.dataset.deviceId);
+      if (menu) {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      }
+      return;
+    }
+
+    const pairedRow = target.closest('.op-paired-row');
+    if (pairedRow) {
+      e.preventDefault();
+      const menu = buildPairedDeviceMenu(pairedRow);
+      showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      return;
+    }
+
+    const clipRow = target.closest('.op-clip-item');
+    if (clipRow) {
+      const menu = buildClipboardItemMenu(clipRow);
+      if (menu) {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      }
+      return;
+    }
+
+    const stagedRow = target.closest('.staged-item');
+    if (stagedRow) {
+      const menu = buildStagedItemMenu(stagedRow);
+      if (menu) {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      }
+      return;
+    }
+
+    if (target.closest('#op-device-toggle')) {
+      const menu = buildConnectedDeviceMenu();
+      if (menu) {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      }
+      return;
+    }
+
+    if (target.closest('#pairing-code-display, .op-pin-row')) {
+      const pinEl = document.getElementById('pairing-code-display');
+      const pin = pinEl ? pinEl.textContent.trim() : '';
+      if (pin && pin !== '------') {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, [
+          {
+            label: 'Copy pairing code',
+            icon: 'copy',
+            action: () => copyTextToClipboard(pin, `Copied pairing code ${pin}`)
+          }
+        ], 'Pairing code');
+      }
+      return;
+    }
+
+    if (target.closest('#qr-code-box, .op-qr-wrapper')) {
+      const pinEl = document.getElementById('pairing-code-display');
+      const pin = pinEl ? pinEl.textContent.trim() : '';
+      const payload = lastSelfInfo && lastSelfInfo.qrPayload ? lastSelfInfo.qrPayload : '';
+      if (pin || payload) {
+        e.preventDefault();
+        showContextMenu(e.clientX, e.clientY, [
+          pin && pin !== '------' ? {
+            label: 'Copy pairing code',
+            icon: 'copy',
+            action: () => copyTextToClipboard(pin, `Copied pairing code ${pin}`)
+          } : null,
+          payload ? {
+            label: 'Copy QR connection data',
+            icon: 'copy',
+            action: () => copyTextToClipboard(payload, 'Copied QR connection data')
+          } : null
+        ], 'Pairing QR');
+      }
+      return;
+    }
+
+    const selection = window.getSelection ? window.getSelection().toString().trim() : '';
+    if (selection) {
+      e.preventDefault();
+      showContextMenu(e.clientX, e.clientY, [
+        {
+          label: 'Copy',
+          icon: 'copy',
+          hint: 'Ctrl+C',
+          action: () => copyTextToClipboard(selection, 'Copied selection')
+        }
+      ]);
+      return;
+    }
+
+    if (currentView === 'files' && target.closest('#op-gallery-container') && (connectedLivePeer || peers.length > 0)) {
+      e.preventDefault();
+      const menu = buildGalleryBackgroundMenu();
+      showContextMenu(e.clientX, e.clientY, menu.entries, menu.header);
+      return;
+    }
+
+    closeContextMenu();
+  });
+
+  if (contextMenuEl) {
+    contextMenuEl.addEventListener('keydown', (e) => {
+      const items = Array.from(contextMenuEl.querySelectorAll('.op-ctx-item:not(:disabled)'));
+      if (items.length === 0) return;
+      const currentIdx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(currentIdx + 1) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(currentIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === 'Tab') {
+        closeContextMenu();
+      }
+    });
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (!isContextMenuOpen()) return;
+    if (contextMenuEl && e.target instanceof Node && !contextMenuEl.contains(e.target)) {
+      closeContextMenu();
+    }
+  });
+  document.addEventListener('scroll', () => {
+    if (isContextMenuOpen()) closeContextMenu();
+  }, true);
+  window.addEventListener('resize', closeContextMenu);
+  window.addEventListener('blur', closeContextMenu);
 
   // Initialize
   loadSelfInfo();

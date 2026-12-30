@@ -118,15 +118,20 @@ class LocalSendGateway {
     }
     if (this.httpServer) {
       const server = this.httpServer;
-      await new Promise((resolve) => {
-        server.close(() => resolve());
-        // Don't let an open upload or keep-alive socket block shutdown.
-        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-      });
+      this.httpServer = null;
+      if (server.listening) {
+        await new Promise((resolve) => {
+          server.close(() => resolve());
+          // Don't let an open upload or keep-alive socket block shutdown.
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        });
+      }
     }
     if (this.udpSocket) {
+      const socket = this.udpSocket;
+      this.udpSocket = null;
       try {
-        this.udpSocket.close();
+        socket.close();
       } catch (err) {
         // UDP socket might already be closed
         logIgnored('udp close', err);
@@ -162,6 +167,7 @@ class LocalSendGateway {
         if (settled) return;
         if (index >= this.portCandidates.length) {
           settled = true;
+          this.httpServer = null;
           reject(Object.assign(new Error('No available LocalSend HTTP port'), { code: 'EADDRINUSE' }));
           return;
         }
@@ -175,6 +181,7 @@ class LocalSendGateway {
             return;
           }
           settled = true;
+          this.httpServer = null;
           reject(err);
         };
         server.once('error', onError);

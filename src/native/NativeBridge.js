@@ -152,6 +152,13 @@ export const NativeBridge = {
     return true;
   },
 
+  async issueLocalAccessToken() {
+    if (TransferServerModule && TransferServerModule.issueLocalAccessToken) {
+      return TransferServerModule.issueLocalAccessToken();
+    }
+    return '';
+  },
+
   // Native streaming chunk upload (content:// URIs never cross the RN bridge as base64)
   async uploadChunkFromUri(url, fileUri, offset, length, headers) {
     if (TransferClientModule && TransferClientModule.uploadChunkFromUri) {
@@ -169,7 +176,7 @@ export const NativeBridge = {
 
   // Native sender: reads the file once, hashes as it goes. useStream sends the whole
   // remainder in one request (/v1/stream); otherwise sequential chunkSize PUTs to /v1/chunk.
-  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false) {
+  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false, sessionToken = '') {
     if (TransferClientModule && TransferClientModule.sendFileStream) {
       return TransferClientModule.sendFileStream(
         baseUrl,
@@ -180,7 +187,8 @@ export const NativeBridge = {
         totalBytes,
         startOffset,
         chunkSize,
-        Boolean(useStream)
+        Boolean(useStream),
+        sessionToken || ''
       );
     }
     throw new Error('TransferClientModule.sendFileStream is not available');
@@ -205,6 +213,14 @@ export const NativeBridge = {
       return StorageModule.listReceivedFiles();
     }
     return [];
+  },
+
+  async getFileSize(fileUri) {
+    if (StorageModule && StorageModule.getFileSize && fileUri) {
+      const size = await StorageModule.getFileSize(fileUri);
+      return Number(size) || 0;
+    }
+    return 0;
   },
 
   async hasAllFilesAccess() {

@@ -67,7 +67,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     private val client: ConnectionsClient by lazy { Nearby.getConnectionsClient(reactApplicationContext) }
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newFixedThreadPool(2)
 
     private class OutgoingFile(val payload: Payload, val pfd: ParcelFileDescriptor, val totalBytes: Long)
 
@@ -85,7 +85,8 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     /** payloadId -> [lastEmitMillis, lastEmitBytes] for 150 ms throttled progress + speed. */
     private val progressClock = ConcurrentHashMap<Long, LongArray>()
 
-    private val activeTransferLockCount = AtomicInteger(0)
+    private val wifiLockHolders: MutableSet<Long> = ConcurrentHashMap.newKeySet<Long>()
+    private val wifiLockSync = Any()
     private val wifiLock: WifiManager.WifiLock? by lazy {
         try {
             val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -103,17 +104,32 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
         }
     }
 
-    private fun acquireWifiLock() {
-        if (activeTransferLockCount.incrementAndGet() == 1) {
-            try {
-                wifiLock?.let { if (!it.isHeld) it.acquire() }
-            } catch (_: Exception) {}
+    private fun acquireWifiLock(payloadId: Long) {
+        synchronized(wifiLockSync) {
+            val wasEmpty = wifiLockHolders.isEmpty()
+            wifiLockHolders.add(payloadId)
+            if (wasEmpty) {
+                try {
+                    wifiLock?.let { if (!it.isHeld) it.acquire() }
+                } catch (_: Exception) {}
+            }
         }
     }
 
-    private fun releaseWifiLock() {
-        if (activeTransferLockCount.decrementAndGet() <= 0) {
-            activeTransferLockCount.set(0)
+    private fun releaseWifiLock(payloadId: Long) {
+        synchronized(wifiLockSync) {
+            if (!wifiLockHolders.remove(payloadId)) return
+            if (wifiLockHolders.isEmpty()) {
+                try {
+                    wifiLock?.let { if (it.isHeld) it.release() }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun releaseAllWifiLocks() {
+        synchronized(wifiLockSync) {
+            wifiLockHolders.clear()
             try {
                 wifiLock?.let { if (it.isHeld) it.release() }
             } catch (_: Exception) {}
@@ -133,7 +149,21 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
             val status = GoogleApiAvailability.getInstance()
                 .isGooglePlayServicesAvailable(reactApplicationContext)
             val ok = status == ConnectionResult.SUCCESS
+            val btManager = reactApplicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+            val bluetoothOn = try {
+                btManager?.adapter?.isEnabled == true
+            } catch (_: Exception) {
+                false
+            }
+            val locManager = reactApplicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val locationOn = try {
+                locManager != null && LocationManagerCompat.isLocationEnabled(locManager)
+            } catch (_: Exception) {
+                false
+            }
             result.putBoolean("supported", ok)
+            result.putBoolean("bluetoothOn", bluetoothOn)
+            result.putBoolean("locationOn", locationOn)
             result.putString(
                 "reason",
                 if (ok) "" else "Google Play Services is not available on this device (code $status)"
@@ -226,10 +256,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
         for (id in incoming.keys.toList()) discardIncoming(id)
         progressClock.clear()
-        activeTransferLockCount.set(0)
-        try {
-            wifiLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {}
+        releaseAllWifiLocks()
         promise.resolve(true)
     }
 
@@ -320,11 +347,11 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
             promise.reject("ERR_NEARBY_UNKNOWN_PAYLOAD", "No prepared file for payload $payloadIdStr")
             return
         }
-        acquireWifiLock()
+        acquireWifiLock(id)
         client.sendPayload(endpointId, record.payload)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
-                releaseWifiLock()
+                releaseWifiLock(id)
                 releaseOutgoing(id)
                 promise.reject("ERR_NEARBY_SEND_FILE", describe(e), e)
             }
@@ -383,43 +410,53 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
             promise.reject("ERR_NEARBY_PAYLOAD_INCOMPLETE", "Payload $payloadIdStr has not finished transferring")
             return
         }
-        ioExecutor.execute {
-            var target: File? = null
-            try {
-                target = uniqueFile(File(resolveReceivedDir(), sanitizeName(fileName)))
-                val digest = MessageDigest.getInstance("SHA-256")
-                var size = 0L
-                openIncoming(record.payload).use { input ->
-                    BufferedOutputStream(FileOutputStream(target), COPY_BUFFER).use { out ->
-                        val buffer = ByteArray(COPY_BUFFER)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            out.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            size += read
+        // Atomically claim the payload so concurrent calls cannot double-save or discard mid-copy.
+        if (!incoming.remove(id, record)) {
+            promise.reject("ERR_NEARBY_UNKNOWN_PAYLOAD", "Payload $payloadIdStr is already being saved or discarded")
+            return
+        }
+        try {
+            ioExecutor.execute {
+                var target: File? = null
+                try {
+                    target = uniqueFile(File(resolveReceivedDir(), sanitizeName(fileName)))
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var size = 0L
+                    openIncoming(record.payload).use { input ->
+                        BufferedOutputStream(FileOutputStream(target), COPY_BUFFER).use { out ->
+                            val buffer = ByteArray(COPY_BUFFER)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                out.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                                size += read
+                            }
+                            out.flush()
                         }
-                        out.flush()
                     }
-                }
-                incoming.remove(id)
-                deleteNearbyTemp(record.payload)
-                MediaScannerConnection.scanFile(reactApplicationContext, arrayOf(target.absolutePath), null, null)
+                    deleteNearbyTemp(record.payload)
+                    MediaScannerConnection.scanFile(reactApplicationContext, arrayOf(target.absolutePath), null, null)
 
-                val result = Arguments.createMap().apply {
-                    putString("payloadId", payloadIdStr)
-                    putString("savedPath", target.absolutePath)
-                    putString("fileName", target.name)
-                    putDouble("fileSize", size.toDouble())
-                    putString("sha256", digest.digest().joinToString("") { String.format("%02x", it) })
+                    val result = Arguments.createMap().apply {
+                        putString("payloadId", payloadIdStr)
+                        putString("savedPath", target.absolutePath)
+                        putString("fileName", target.name)
+                        putDouble("fileSize", size.toDouble())
+                        putString("sha256", digest.digest().joinToString("") { String.format("%02x", it) })
+                    }
+                    promise.resolve(result)
+                } catch (e: Exception) {
+                    if (target != null && target.exists() && !target.delete()) {
+                        Log.w(TAG, "Could not remove partial copy ${target.absolutePath}")
+                    }
+                    deleteNearbyTemp(record.payload)
+                    promise.reject("ERR_NEARBY_SAVE_FAILED", e.localizedMessage, e)
                 }
-                promise.resolve(result)
-            } catch (e: Exception) {
-                if (target != null && target.exists() && !target.delete()) {
-                    Log.w(TAG, "Could not remove partial copy ${target.absolutePath}")
-                }
-                promise.reject("ERR_NEARBY_SAVE_FAILED", e.localizedMessage, e)
             }
+        } catch (e: Exception) {
+            deleteNearbyTemp(record.payload)
+            promise.reject("ERR_NEARBY_SAVE_FAILED", e.localizedMessage, e)
         }
     }
 
@@ -520,7 +557,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                 }
                 Payload.Type.FILE -> {
                     incoming[payload.id] = IncomingFile(endpointId, payload)
-                    acquireWifiLock()
+                    acquireWifiLock(payload.id)
                     sendEvent("NearbyIncomingFile", Arguments.createMap().apply {
                         putString("endpointId", endpointId)
                         putString("payloadId", payload.id.toString())
@@ -580,7 +617,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
             if (terminal) {
                 progressClock.remove(id)
-                releaseWifiLock()
+                releaseWifiLock(id)
                 if (direction == "send") releaseOutgoing(id)
                 // A received file that failed or was cancelled is never saved.
                 if (direction == "receive" && status != "success") discardIncoming(id)
@@ -641,6 +678,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     }
 
     private fun discardIncoming(id: Long): Boolean {
+        releaseWifiLock(id)
         val record = incoming.remove(id) ?: return false
         deleteNearbyTemp(record.payload)
         return true
@@ -653,6 +691,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     }
 
     private fun releaseOutgoing(id: Long) {
+        releaseWifiLock(id)
         val record = outgoing.remove(id) ?: return
         try {
             record.pfd.close()
@@ -731,18 +770,17 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     override fun invalidate() {
         client.stopAllEndpoints()
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
-        activeTransferLockCount.set(0)
-        try {
-            wifiLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {}
-        ioExecutor.shutdown()
+        for (id in incoming.keys.toList()) discardIncoming(id)
+        releaseAllWifiLocks()
+        ioExecutor.shutdownNow()
         super.invalidate()
     }
 
     companion object {
         private const val TAG = "LocalShareNearby"
         const val SERVICE_ID = "com.rohan.localshare"
-        private val STRATEGY: Strategy = Strategy.P2P_POINT_TO_POINT
+        // P2P_CLUSTER handles simultaneous advertise + discover across 2+ nearby phones reliably.
+        private val STRATEGY: Strategy = Strategy.P2P_CLUSTER
         /** ConnectionsClient.MAX_BYTES_DATA_SIZE (32 KiB). */
         const val MAX_BYTES_PAYLOAD = 32768
         private const val COPY_BUFFER = 512 * 1024

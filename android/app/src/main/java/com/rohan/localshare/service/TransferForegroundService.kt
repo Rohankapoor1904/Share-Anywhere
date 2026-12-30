@@ -42,6 +42,11 @@ class TransferForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        wakeLock?.let {
+            try {
+                it.acquire(10 * 60 * 1000L)
+            } catch (_: Exception) {}
+        }
         val title = intent?.getStringExtra("title") ?: "LocalShare Active"
         val content = intent?.getStringExtra("content") ?: "Transferring files over local network..."
         val progress = intent?.getIntExtra("progress", -1) ?: -1
@@ -75,6 +80,10 @@ class TransferForegroundService : Service() {
         }
 
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        stopSelf()
     }
 
     private fun canPostNotifications(): Boolean {
@@ -170,21 +179,28 @@ class TransferForegroundServiceModule(reactContext: ReactApplicationContext) :
     fun updateProgress(title: String, content: String, progress: Int) {
         try {
             val context = reactApplicationContext
-            val intent = Intent(context, TransferForegroundService::class.java).apply {
-                putExtra("title", title)
-                putExtra("content", content)
-                putExtra("progress", progress)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                sendEvent("ServiceState", "progress_skipped")
+                return
             }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            val builder = NotificationCompat.Builder(context, TransferForegroundService.CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(content)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setOngoing(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+            if (progress in 0..100) {
+                builder.setProgress(100, progress, false)
             }
-
+            NotificationManagerCompat.from(context).notify(
+                TransferForegroundService.NOTIFICATION_ID,
+                builder.build()
+            )
             sendEvent("ServiceState", "progress")
         } catch (e: Exception) {
-            // Service may be stopped or background-restricted; surface the failure to JS.
             sendEvent("ServiceState", "progress_failed")
         }
     }

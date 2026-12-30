@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import DocumentPicker from 'react-native-document-picker';
 import { useLocalShare } from '../engine/providers';
+import { NativeBridge } from '../native/NativeBridge';
 import { useTheme } from '../theme';
 import GlassCard from '../components/GlassCard';
 import QueueList from '../components/QueueList';
@@ -36,16 +37,22 @@ export default function ShareHubScreen({ route, navigation }) {
     try {
       const results = await DocumentPicker.pick({
         allowMultiSelection: true,
-        type: [DocumentPicker.types.allFiles],
-        copyTo: 'cachesDirectory'
+        type: [DocumentPicker.types.allFiles]
       });
 
-      const newFiles = results.map((file) => ({
-        id: file.uri,
-        name: file.name || 'unnamed_file',
-        size: file.size || 0,
-        path: file.fileCopyUri || file.uri,
-        type: file.type || 'application/octet-stream'
+      const newFiles = await Promise.all(results.map(async (file) => {
+        const path = file.uri || file.fileCopyUri;
+        let size = Number(file.size) || 0;
+        if (size <= 0 && path && NativeBridge.isAvailable()) {
+          size = await NativeBridge.getFileSize(path);
+        }
+        return {
+          id: file.uri,
+          name: file.name || 'unnamed_file',
+          size,
+          path,
+          type: file.type || 'application/octet-stream'
+        };
       }));
 
       setStagedFiles((prev) => [...prev, ...newFiles]);
@@ -84,6 +91,17 @@ export default function ShareHubScreen({ route, navigation }) {
   return (
     <AmbientBackground>
       <SafeAreaView style={styles.safeArea}>
+      <View style={[styles.topHeader, { borderBottomColor: theme.colors.border }]}>
+        <TouchableOpacity
+          style={[styles.backBtn, { backgroundColor: theme.colors.cardSolid, borderColor: theme.colors.border }]}
+          onPress={() => navigation.goBack()}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+        >
+          <Icon name="chevron-left" size={18} color={theme.colors.text} strokeWidth={2.2} />
+        </TouchableOpacity>
+        <Text style={[styles.topHeaderTitle, { color: theme.colors.text }]}>Share Files</Text>
+      </View>
       <ScrollView contentContainerStyle={styles.container}>
         {/* Destination Peer Selector */}
         <GlassCard style={styles.card} variant={selectedPeer ? 'highlighted' : 'default'}>
@@ -208,6 +226,27 @@ export default function ShareHubScreen({ route, navigation }) {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1
+  },
+  topHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth
+  },
+  backBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12
+  },
+  topHeaderTitle: {
+    fontSize: 18,
+    fontWeight: '700'
   },
   container: {
     padding: 16,

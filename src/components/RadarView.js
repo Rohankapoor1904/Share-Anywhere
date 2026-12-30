@@ -1,12 +1,85 @@
 import React, { useEffect, useRef } from 'react';
-import { View, Text, Animated, StyleSheet, Easing, AccessibilityInfo } from 'react-native';
+import { View, Text, TouchableOpacity, Animated, StyleSheet, Easing, AccessibilityInfo } from 'react-native';
 import { useTheme } from '../theme';
+import Icon from './Icon';
 
 const AnimatedView = /** @type {any} */ (Animated.View);
 
 const SWEEP_DURATION = 3500;
 const PULSE_DURATION = 2600;
 const TICK_COUNT = 24;
+
+function platformIcon(platform) {
+  switch (platform) {
+    case 'android': return 'android';
+    case 'ios': return 'ios';
+    case 'desktop': return 'desktop';
+    case 'localsend':
+    case 'localsend-https': return 'localsend';
+    default: return 'devices';
+  }
+}
+
+export function PeerBlip({ peer, position, onPress }) {
+  const { theme } = useTheme();
+  const aura = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    const anim = Animated.loop(
+      Animated.sequence([
+        Animated.timing(aura, { toValue: 1, duration: 1400, useNativeDriver: true }),
+        Animated.timing(aura, { toValue: 0, duration: 1400, useNativeDriver: true })
+      ])
+    );
+    anim.start();
+    return () => anim.stop();
+  }, [aura]);
+
+  return (
+    <TouchableOpacity
+      style={[styles.peerNode, { transform: [{ translateX: position.x }, { translateY: position.y }] }]}
+      onPress={onPress}
+      activeOpacity={0.75}
+      accessibilityRole="button"
+      accessibilityLabel={`Open ${peer.displayName || 'peer'}`}
+    >
+      <View style={styles.blipIconWrapper}>
+        <AnimatedView
+          pointerEvents="none"
+          style={[
+            styles.blipAura,
+            {
+              backgroundColor: theme.colors.primaryGlow,
+              borderColor: theme.colors.primary,
+              opacity: aura.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0.15] }),
+              transform: [{ scale: aura.interpolate({ inputRange: [0, 1], outputRange: [1, 1.6] }) }]
+            }
+          ]}
+        />
+        <View style={[styles.blipIcon, { backgroundColor: theme.colors.primaryGlow, borderColor: 'transparent' }]}>
+          <Icon name={platformIcon(peer.platform)} size={17} color={theme.colors.primary} strokeWidth={1.9} />
+        </View>
+      </View>
+
+      <View style={[styles.blipPill, { backgroundColor: theme.colors.cardSolid, borderColor: theme.colors.borderHighlight }]}>
+        <Text style={[styles.blipName, { color: theme.colors.text }]} numberOfLines={1}>
+          {peer.displayName || 'Peer'}
+        </Text>
+        <Text style={[styles.blipIp, { color: theme.colors.textMuted }]} numberOfLines={1}>
+          {peer.address}
+        </Text>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
+export const getPositionForPeer = (index, total) => {
+  const angle = (index / Math.max(1, total)) * 2 * Math.PI - Math.PI / 2;
+  const radius = 92;
+  const x = Math.cos(angle) * radius;
+  const y = Math.sin(angle) * radius;
+  return { x, y };
+};
 
 /**
  * High-tech sonar radar visualisation with a rotating sweep arm, two staggered
@@ -295,5 +368,51 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.25,
     shadowRadius: 4
+  },
+  peerNode: {
+    position: 'absolute',
+    alignItems: 'center',
+    width: 96,
+    marginLeft: -48,
+    marginTop: -20
+  },
+  blipIconWrapper: {
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  blipAura: {
+    position: 'absolute',
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1
+  },
+  blipIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  blipPill: {
+    marginTop: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 9,
+    borderWidth: 1,
+    alignItems: 'center',
+    maxWidth: 96
+  },
+  blipName: {
+    fontSize: 10,
+    fontWeight: '700'
+  },
+  blipIp: {
+    fontSize: 8,
+    fontWeight: '600',
+    marginTop: 1
   }
 });

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -24,8 +24,7 @@ import GlassCard from '../components/GlassCard';
 import EmptyState from '../components/EmptyState';
 import Icon from '../components/Icon';
 import AmbientBackground from '../components/AmbientBackground';
-import RadarView from '../components/RadarView';
-import { PeerBlip, getPositionForPeer } from './RadarScreen';
+import RadarView, { PeerBlip, getPositionForPeer } from '../components/RadarView';
 import { formatBytes } from '../utils/byteFormat';
 import { defaultLogger } from '../utils/logger';
 
@@ -228,6 +227,7 @@ export default function DevicesScreen({ navigation }) {
     connectedPeerTelemetry,
     isLiveConnected,
     liveClipboardEnabled,
+    nearbyState,
     connectToPeer,
     disconnectLive,
     showToast
@@ -243,6 +243,7 @@ export default function DevicesScreen({ navigation }) {
   const [viewMode, setViewMode] = useState('list');
   const [qrModalVisible, setQrModalVisible] = useState(false);
   const [scannerModalVisible, setScannerModalVisible] = useState(false);
+  const scanLockRef = useRef(false);
   const [pairingInput, setPairingInput] = useState('');
   const [codeError, setCodeError] = useState('');
   const [codeTargets, setCodeTargets] = useState(/** @type {any[]} */ ([]));
@@ -389,6 +390,7 @@ export default function DevicesScreen({ navigation }) {
 
   const openScanner = useCallback(async (promptForCamera = true) => {
     setCameraRuntimeError('');
+    scanLockRef.current = false;
     setScannerModalVisible(true);
     const alreadyGranted = await syncCameraPermission();
     if (alreadyGranted || visionHasCameraPermission) {
@@ -423,9 +425,11 @@ export default function DevicesScreen({ navigation }) {
     } catch (err) {
       const message = err && err.message ? String(err.message) : '';
       defaultLogger.warn('Live connect failed:', message);
-      let text = `Couldn't reach ${name}. Check that it's on the same Wi-Fi.`;
+      let text = `Couldn't reach ${name}. Check that both devices are on the same Wi-Fi or hotspot.`;
       if (/403/.test(message)) text = `${name} declined the connection.`;
       else if (/429/.test(message)) text = 'Too many wrong codes. Wait a few minutes and try again.';
+      else if (/ECONNREFUSED|refused/i.test(message)) text = `${name} refused the connection. Open Share Anywhere on ${name} and try again.`;
+      else if (/abort|timeout/i.test(message)) text = `${name} did not respond in time. Try again.`;
       if (showToast) showToast(text);
     }
   };
@@ -438,9 +442,15 @@ export default function DevicesScreen({ navigation }) {
   };
 
   const handleQrPayload = (payload) => {
+    if (scanLockRef.current) return;
     try {
       const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
       if (parsed && parsed.address) {
+        if (parsed.address === '127.0.0.1' || parsed.address === '0.0.0.0') {
+          if (showToast) showToast('The other device is not sharing a Wi-Fi or hotspot IP yet. Wait a second and retry.');
+          return;
+        }
+        scanLockRef.current = true;
         closeScanner();
         connectSafely({
           deviceId: parsed.deviceId || `qr-${parsed.address}`,
@@ -450,7 +460,7 @@ export default function DevicesScreen({ navigation }) {
           fingerprint: parsed.fingerprint || '',
           // The PC's QR includes its pairing code, which pairs without a prompt.
           pairingCode: typeof parsed.code === 'string' ? parsed.code : '',
-          platform: 'desktop'
+          platform: parsed.platform || 'desktop'
         });
       }
     } catch (err) {
@@ -479,7 +489,7 @@ export default function DevicesScreen({ navigation }) {
       addManualPeer(host, port, '');
       // No code: the PC asks its user to approve this phone.
       connectSafely({
-        deviceId: `manual-${host}`,
+        deviceId: `manual-${host}-${port}`,
         displayName: `Device (${host})`,
         address: host,
         port,
@@ -493,7 +503,7 @@ export default function DevicesScreen({ navigation }) {
       setCodeError('Enter the 6-digit code from your PC, or its IP address.');
       return;
     }
-    const pcs = peers.filter((p) => p.platform === 'desktop');
+    const pcs = peers.filter((p) => p.platform === 'desktop' || p.platform === 'unknown');
     if (pcs.length === 1) {
       closeScanner();
       connectSafely({ ...pcs[0], pairingCode: code });
@@ -681,6 +691,24 @@ export default function DevicesScreen({ navigation }) {
             >
               <Text style={[styles.smallPillText, { color: theme.colors.onPrimary }]}>Allow</Text>
             </TouchableOpacity>
+          </View>
+        </GlassCard>
+      ) : null}
+
+      {Platform.OS === 'android' && nearbyState && nearbyState.supported && nearbyState.enabled && nearbyState.error ? (
+        <GlassCard style={styles.accessBanner}>
+          <View style={styles.accessBannerRow}>
+            <View style={[styles.accessBannerIcon, { backgroundColor: theme.colors.warningGlow }]}>
+              <Icon name="radar" size={18} color={theme.colors.warning} strokeWidth={2} />
+            </View>
+            <View style={styles.accessBannerText}>
+              <Text style={[styles.accessBannerTitle, { color: theme.colors.text }]}>
+                Offline discovery paused
+              </Text>
+              <Text style={[styles.accessBannerSub, { color: theme.colors.textSecondary }]}>
+                {nearbyState.error}
+              </Text>
+            </View>
           </View>
         </GlassCard>
       ) : null}

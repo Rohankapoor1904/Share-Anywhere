@@ -96,6 +96,7 @@ class OfflinePcSession {
 
   /** Leave the hotspot and reconnect the previous Wi-Fi. */
   async end() {
+    this.cancelled = true;
     this.handshake = null;
     this.peer = null;
     let error = null;
@@ -122,13 +123,20 @@ class OfflinePcSession {
       throw new BootstrapError('A connection without Wi-Fi is already in progress', 'ERR_OFFLINE_BUSY');
     }
     this.busy = true;
+    this.cancelled = false;
     const phoneInfo = phone || { deviceId: `hotspot-${creds.ip.replace(/\./g, '-')}`, displayName: 'Phone (hotspot)', platform: 'android' };
     try {
       this._set({ step: 'joining', phone: phoneInfo, ssid: creds.ssid });
       await this.joiner.join(
         { ssid: creds.ssid, password: creds.pass, security: creds.sec, ip: creds.ip, port: creds.port },
-        { onStep: (step) => this._set({ step, phone: phoneInfo, ssid: creds.ssid }) }
+        {
+          onStep: (step) => this._set({ step, phone: phoneInfo, ssid: creds.ssid }),
+          isCancelled: () => this.cancelled
+        }
       );
+      if (this.cancelled) {
+        throw new BootstrapError('Connection cancelled', 'ERR_OFFLINE_CANCELLED');
+      }
       this._set({ step: 'connecting', phone: phoneInfo, ssid: creds.ssid });
       const peer = {
         deviceId: phoneInfo.deviceId,

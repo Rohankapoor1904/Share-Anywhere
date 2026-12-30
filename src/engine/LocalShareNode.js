@@ -14,10 +14,9 @@ import { NativeEvents } from '../native/NativeEvents';
 import { NativeNearbyTransport } from '../native/NearbyTransport';
 import { NativePcBootstrapTransport } from '../native/PcBootstrapTransport';
 import { generateDeviceName, sanitizeDeviceName } from '../utils/deviceName';
-import { requestDiscoveryPermissions, ensureNotificationPermission } from '../utils/permissions';
+import { requestDiscoveryPermissions } from '../utils/permissions';
 import {
   kDefaultPort,
-  kBleServiceUuid,
   kPeerStaleMs
 } from '../utils/protocol';
 import { defaultLogger } from '../utils/logger';
@@ -26,6 +25,7 @@ import { formatBytes } from '../utils/byteFormat';
 const logger = defaultLogger;
 
 const NEARBY_ENABLED_KEY = '@localshare:nearby_enabled';
+const PAIRING_SETTINGS_KEY = '@localshare:pairing_settings';
 
 /**
  * Safely resolve local Wi-Fi IP address across mobile native and desktop/test environments.
@@ -130,6 +130,9 @@ export class LocalShareNode {
     this.nearbySupported = false;
     this.nearbyEnabled = true;
     this.nearbyReason = '';
+    this.nearbyError = '';
+    this.nearbyBluetoothOn = true;
+    this.nearbyLocationOn = true;
     this.nearby = new NearbyController({
       events: this.events,
       pairing: this.pairing,
@@ -169,6 +172,8 @@ export class LocalShareNode {
     this.detectedLocalIp = '';
     this.discovering = false;
     this.serverStarted = false;
+    this.serverError = '';
+    this._serverStartPromise = null;
     this.staleIntervalId = null;
     this.subnetScanIntervalId = null;
     this.isScanningSubnet = false;
@@ -310,54 +315,56 @@ export class LocalShareNode {
     this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
   }
 
+  async _ensureServerStarted() {
+    if (this.serverStarted) return true;
+    if (this._serverStartPromise) return this._serverStartPromise;
+    this._serverStartPromise = (async () => {
+      this.serverError = '';
+      const candidatePorts = Array.from(new Set([this.selfDevice.port || kDefaultPort, kDefaultPort, 53328]));
+      let lastError = '';
+      for (const candidate of candidatePorts) {
+        try {
+          const bound = await NativeBridge.startServer(candidate);
+          const actual = typeof bound === 'number' ? bound : Number(bound && bound.port);
+          this.selfDevice.port = Number.isFinite(actual) && actual > 0 ? actual : candidate;
+          this.serverStarted = true;
+          this.serverError = '';
+          NativeBridge.updateDeviceInfo({
+            deviceId: this.selfDevice.deviceId,
+            displayName: this.selfDevice.displayName,
+            platform: this.selfDevice.platform
+          });
+          this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
+          return true;
+        } catch (err) {
+          lastError = err && err.message ? String(err.message) : String(err);
+          logger.warn(`Native transfer server could not bind port ${candidate}:`, lastError);
+        }
+      }
+      this.serverError = lastError || 'Could not start local receiver server';
+      logger.warn('Native transfer server failed on all candidate ports; mDNS advertisement is disabled');
+      return false;
+    })();
+    try {
+      return await this._serverStartPromise;
+    } finally {
+      this._serverStartPromise = null;
+    }
+  }
+
   async start() {
     // Identity and saved pairings first: everything after this advertises the id,
     // and auto-reconnect needs the stored token to connect without a prompt.
     await this._loadIdentity();
     await loadPeerTokens();
+    await this._loadPairingSettings();
 
-    // Notifications must be permitted before the status notification is posted,
-    // otherwise Android 13+ silently drops it and the user gets no feedback until
-    // a transfer is already in flight.
-    try {
-      await ensureNotificationPermission();
-      await requestDiscoveryPermissions();
-    } catch (err) {
-      logger.warn('Permission request error during startup:', err.message);
-    }
+    // Start the native HTTP server immediately BEFORE any permission dialog or
+    // cert generation so port 53318 is listening even if the user scans a QR right away.
+    await this._ensureServerStarted();
+    await this._refreshLocalAddress();
 
-    try {
-      const cert = await NativeBridge.getEphemeralCert();
-      this.selfDevice.fingerprint = cert.fingerprint || '';
-    } catch (err) {
-      logger.warn('Failed retrieving ephemeral cert from native layer:', err.message);
-    }
-
-    // Start the native server on the first free candidate port and advertise
-    // only the port the OS actually bound.
-    this.serverStarted = false;
-    const candidatePorts = Array.from(new Set([this.selfDevice.port, 53328]));
-    for (const candidate of candidatePorts) {
-      try {
-        const bound = await NativeBridge.startServer(candidate);
-        const actual = typeof bound === 'number' ? bound : Number(bound && bound.port);
-        this.selfDevice.port = Number.isFinite(actual) && actual > 0 ? actual : candidate;
-        this.serverStarted = true;
-        NativeBridge.updateDeviceInfo({
-          deviceId: this.selfDevice.deviceId,
-          displayName: this.selfDevice.displayName,
-          platform: this.selfDevice.platform
-        });
-        break;
-      } catch (err) {
-        logger.warn(`Native transfer server could not bind port ${candidate}:`, err.message);
-      }
-    }
-    if (!this.serverStarted) {
-      logger.warn('Native transfer server failed on all candidate ports; mDNS advertisement is disabled');
-    }
-
-    // Bind native events
+    // Bind native events immediately so incoming sessions/events are never missed.
     this.nativeUnsub = NativeEvents.subscribeAll({
       onPeerFound: (peer) => this._handlePeerSighting({ ...peer, discoveryChannel: 'mdns' }),
       onPeerLost: (peerId) => this._handlePeerLost(peerId),
@@ -369,21 +376,31 @@ export class LocalShareNode {
           logger.warn('Failed handling incoming session:', err.message);
         });
       },
+      onIncomingSessionTimeout: ({ sessionId }) => {
+        this.receiveController.pendingApprovals.delete(sessionId);
+        this.events.emit('PIN_CHALLENGE_DISMISSED', { sessionId });
+      },
       onReceiveProgress: (progress) => this.receiveController.handleChunkProgress(progress),
       onFileReceived: (file) => this.receiveController.handleFileReceived(file),
       onSendProgress: (progress) => this.events.emit(EngineEventType.TRANSFER_PROGRESS, progress),
-      onSendFinished: (session) => this.events.emit(EngineEventType.TRANSFER_COMPLETED, session),
-      onSendFailed: (err) => this.events.emit(EngineEventType.TRANSFER_FAILED, err),
+      // Per-file native completion/failure; SendController owns session-level TRANSFER_COMPLETED / TRANSFER_FAILED.
+      onSendFinished: (fileResult) => {
+        logger.debug('Native file send finished:', fileResult?.sessionId, fileResult?.fileId);
+      },
+      onSendFailed: (err) => {
+        logger.debug('Native file send failed:', err?.sessionId, err?.fileId, err?.error);
+      },
       onServiceState: () => {},
       onClipboardChanged: async ({ text, hash }) => {
-        if (!this.connectedPeer || !this.liveClipboardEnabled) return;
+        const peer = this.connectedPeer;
+        if (!peer || !this.liveClipboardEnabled) return;
         if (hash && hash === this.lastClipboardHash) return;
         this.lastClipboardHash = hash;
         this.addClipboardHistory(text, hash, 'local');
         try {
-          await fetch(`http://${this.connectedPeer.address}:${this.connectedPeer.port}/v1/clipboard`, {
+          await fetch(`http://${peer.address}:${peer.port}/v1/clipboard`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(this.connectedPeer) },
+            headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
             body: JSON.stringify({
               text,
               hash,
@@ -391,7 +408,7 @@ export class LocalShareNode {
               timestamp: Date.now()
             })
           });
-          this.refreshPeerLastSeen(this.connectedPeer.deviceId);
+          this.refreshPeerLastSeen(peer.deviceId);
         } catch (err) {
           logger.warn('Failed pushing clipboard to peer:', err.message);
         }
@@ -402,12 +419,13 @@ export class LocalShareNode {
         this.events.emit('CLIPBOARD_SYNCED', { text, hash, senderDeviceId });
       },
       onLivePeerConnected: (peerInfo) => {
-        // A PC that connects to this phone hands over a token for calling it back.
+        // A peer that connects to this phone hands over a token for calling it back.
         if (peerInfo && peerInfo.accessToken) {
           setPeerAccessToken(peerInfo, peerInfo.accessToken);
         }
         this.connectedPeer = peerInfo;
         this.refreshPeerLastSeen(peerInfo.deviceId);
+        this._startLiveHeartbeat(peerInfo);
         if (NativeBridge.isAvailable()) {
           NativeBridge.startClipboardMonitoring();
         }
@@ -417,6 +435,10 @@ export class LocalShareNode {
       },
       onLivePeerDisconnected: () => {
         this.connectedPeer = null;
+        if (this.pingIntervalId) {
+          clearInterval(this.pingIntervalId);
+          this.pingIntervalId = null;
+        }
         if (NativeBridge.isAvailable()) {
           NativeBridge.stopClipboardMonitoring();
         }
@@ -425,9 +447,30 @@ export class LocalShareNode {
       }
     });
 
+    try {
+      // eslint-disable-next-line global-require
+      const netInfoModule = require('@react-native-community/netinfo');
+      const NetInfo = netInfoModule.default || netInfoModule;
+      if (NetInfo && typeof NetInfo.addEventListener === 'function') {
+        this.netInfoUnsub = NetInfo.addEventListener((state) => {
+          const nextIp = /** @type {*} */ (state?.details)?.ipAddress;
+          if (typeof nextIp === 'string' && nextIp && nextIp !== this.detectedLocalIp) {
+            this.detectedLocalIp = nextIp;
+            this.selfDevice.address = nextIp;
+            this._purgeSelfPeers();
+            this.events.emit(EngineEventType.ENGINE_STATE_CHANGED, { localIp: nextIp });
+          }
+        });
+      }
+    } catch (err) {
+      logger.debug('NetInfo listener unavailable:', err.message);
+    }
+
     if (AppState && typeof AppState.addEventListener === 'function') {
       this.appStateSub = AppState.addEventListener('change', (nextState) => {
         if (nextState === 'active') {
+          this._ensureServerStarted().catch((err) => logger.debug('Resume server check failed:', err.message));
+          this._refreshLocalAddress().catch((err) => logger.debug('Resume IP refresh failed:', err.message));
           if (NativeBridge.isAvailable()) {
             NativeBridge.checkClipboardOnActive();
           }
@@ -435,6 +478,9 @@ export class LocalShareNode {
             this._pingConnectedPeer(this.connectedPeer).catch((err) => {
               logger.debug('Resume ping failed:', err.message);
             });
+          }
+          if (this.discovering && this.nearbyEnabled && (!this.nearby.active || this.nearbyError)) {
+            this._initNearby().catch((err) => logger.debug('Resume Nearby retry failed:', err.message));
           }
         }
       });
@@ -456,6 +502,22 @@ export class LocalShareNode {
     this.staleIntervalId = setInterval(() => {
       this._sweepStalePeers();
     }, 5000);
+
+    // Load identity fingerprint without blocking server startup.
+    try {
+      const cert = await NativeBridge.getEphemeralCert();
+      this.selfDevice.fingerprint = cert.fingerprint || '';
+      this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
+    } catch (err) {
+      logger.warn('Failed retrieving ephemeral cert from native layer:', err.message);
+    }
+
+    // Request permissions once (deduped) after server & listeners are ready.
+    try {
+      await requestDiscoveryPermissions();
+    } catch (err) {
+      logger.warn('Permission request error during startup:', err.message);
+    }
 
     await this._initNearby();
 
@@ -482,9 +544,19 @@ export class LocalShareNode {
       const support = await this.nearby.checkSupport();
       this.nearbySupported = support.supported;
       this.nearbyReason = support.reason;
+      this.nearbyBluetoothOn = support.bluetoothOn !== false;
+      this.nearbyLocationOn = support.locationOn !== false;
+      if (this.nearbySupported && !this.nearbyBluetoothOn) {
+        this.nearbyError = 'Turn on Bluetooth to discover nearby phones without Wi-Fi.';
+      } else if (this.nearbySupported && !this.nearbyLocationOn) {
+        this.nearbyError = 'Turn on Location to discover nearby phones without Wi-Fi.';
+      } else if (this.nearbySupported) {
+        this.nearbyError = '';
+      }
     } catch (err) {
       this.nearbySupported = false;
       this.nearbyReason = err && err.message ? err.message : 'Nearby availability check failed';
+      this.nearbyError = this.nearbyReason;
       logger.warn('Nearby availability check failed:', err);
     }
     this.events.emit('NEARBY_STATE_CHANGED', this.getNearbyState());
@@ -495,13 +567,17 @@ export class LocalShareNode {
   }
 
   /**
-   * @returns {{ supported: boolean, enabled: boolean, reason: string }}
+   * @returns {{ supported: boolean, enabled: boolean, active: boolean, reason: string, error: string, bluetoothOn: boolean, locationOn: boolean }}
    */
   getNearbyState() {
     return {
       supported: this.nearbySupported,
       enabled: this.nearbyEnabled,
-      reason: this.nearbyReason
+      active: Boolean(this.nearby && this.nearby.active),
+      reason: this.nearbyReason,
+      error: this.nearbyError,
+      bluetoothOn: this.nearbyBluetoothOn,
+      locationOn: this.nearbyLocationOn
     };
   }
 
@@ -534,9 +610,26 @@ export class LocalShareNode {
     if (!this.nearbySupported || !this.nearbyEnabled) return;
     try {
       await this.nearby.startDiscovery();
+      this.nearbyError = '';
+      if (!this.nearbyBluetoothOn) {
+        this.nearbyError = 'Turn on Bluetooth to discover nearby phones without Wi-Fi.';
+      } else if (!this.nearbyLocationOn) {
+        this.nearbyError = 'Turn on Location to discover nearby phones without Wi-Fi.';
+      }
     } catch (err) {
-      logger.warn('Nearby discovery could not start:', err && err.message ? err.message : err);
+      const msg = err && err.message ? String(err.message) : 'Offline discovery could not start';
+      if (/8034|BLUETOOTH_SCAN|8035|BLUETOOTH_ADVERTISE|8036|BLUETOOTH_CONNECT/i.test(msg)) {
+        this.nearbyError = 'Allow Bluetooth permissions to find phones without Wi-Fi.';
+      } else if (/8031|LOCATION|8030/i.test(msg)) {
+        this.nearbyError = 'Allow Location permission and turn Location on to find phones without Wi-Fi.';
+      } else if (!this.nearbyBluetoothOn) {
+        this.nearbyError = 'Turn on Bluetooth to discover nearby phones without Wi-Fi.';
+      } else {
+        this.nearbyError = msg;
+      }
+      logger.warn('Nearby discovery could not start:', msg);
     }
+    this.events.emit('NEARBY_STATE_CHANGED', this.getNearbyState());
   }
 
   /** Forget every peer that was only reachable over Nearby. */
@@ -637,11 +730,20 @@ export class LocalShareNode {
    */
   _updateProgressNotification(progress) {
     try {
-      const { direction, fileName, transferredBytes, totalBytes, speed } = progress || {};
+      const { sessionId, direction, fileName, transferredBytes, totalBytes, speed } = progress || {};
       const label = direction === 'receive' ? 'Receiving' : 'Sending';
       const percent = totalBytes > 0
         ? Math.min(100, Math.round((transferredBytes / totalBytes) * 100))
         : -1;
+      const now = Date.now();
+      const key = sessionId || fileName || 'default';
+      if (!this._lastNotifProgress) this._lastNotifProgress = new Map();
+      const prev = this._lastNotifProgress.get(key);
+      if (prev && prev.percent === percent && now - prev.at < 250 && percent < 100) {
+        return;
+      }
+      this._lastNotifProgress.set(key, { percent, at: now });
+      if (percent >= 100) this._lastNotifProgress.delete(key);
       const speedText = speed > 0 ? ` • ${formatBytes(speed)}/s` : '';
       const name = fileName || 'file';
       const content = percent >= 0
@@ -677,6 +779,14 @@ export class LocalShareNode {
         this.appStateSub.remove();
       }
       this.appStateSub = null;
+    }
+    if (this.netInfoUnsub) {
+      try {
+        this.netInfoUnsub();
+      } catch (err) {
+        logger.debug('NetInfo unsubscribe warning:', err.message);
+      }
+      this.netInfoUnsub = null;
     }
     this.connectedPeer = null;
     try {
@@ -746,6 +856,7 @@ export class LocalShareNode {
 
   async startDiscovery() {
     this.discovering = true;
+    await this._ensureServerStarted();
     await this._refreshLocalAddress();
 
     try {
@@ -754,42 +865,44 @@ export class LocalShareNode {
       logger.warn('Permission request error during discovery start:', err.message);
     }
 
-    try {
-      if (this.serverStarted) {
-        await NativeBridge.registerMdns(this.selfDevice.port, {
-          deviceId: this.selfDevice.deviceId,
-          displayName: this.selfDevice.displayName,
-          fingerprint: this.selfDevice.fingerprint,
-          platform: this.selfDevice.platform,
-          port: String(this.selfDevice.port)
-        });
-      } else {
-        logger.warn('Skipping mDNS advertisement because the transfer server is not running');
+    // Run mDNS, Nearby, and active subnet probe concurrently for fast peer discovery.
+    const mdnsTask = (async () => {
+      try {
+        if (this.serverStarted) {
+          await NativeBridge.registerMdns(this.selfDevice.port, {
+            deviceId: this.selfDevice.deviceId,
+            displayName: this.selfDevice.displayName,
+            fingerprint: this.selfDevice.fingerprint,
+            platform: this.selfDevice.platform,
+            port: String(this.selfDevice.port)
+          });
+        } else {
+          logger.warn('Skipping mDNS advertisement because the transfer server is not running');
+        }
+        await NativeBridge.startMdnsDiscovery();
+      } catch (err) {
+        logger.warn('Native discovery startup error:', err.message);
       }
-      await NativeBridge.startMdnsDiscovery();
-      await NativeBridge.startBleAdvertising(kBleServiceUuid, this.selfDevice.deviceId);
-      await NativeBridge.startBleScanning(kBleServiceUuid);
-    } catch (err) {
-      logger.warn('Native discovery startup error:', err.message);
-    }
+    })();
 
-    // Offline phones (no shared Wi-Fi) are found over Nearby; failures never block LAN discovery.
-    await this._startNearby();
-
-    // Trigger immediate subnet scan
-    this.scanSubnet().catch((err) => {
+    const nearbyTask = this._startNearby();
+    const subnetTask = this.scanSubnet().catch((err) => {
       logger.warn('Initial subnet scan warning:', err.message);
     });
 
-    // Start periodic background subnet scan every 15 seconds
+    await Promise.allSettled([mdnsTask, nearbyTask]);
+    void subnetTask;
+
+    // Start periodic background subnet scan every 30 seconds (parallel probes finish in ~6s)
     if (!this.subnetScanIntervalId) {
       this.subnetScanIntervalId = setInterval(() => {
-        if (this.discovering) {
+        const isForeground = !AppState || !AppState.currentState || AppState.currentState === 'active';
+        if (this.discovering && isForeground && !this.connectedPeer) {
           this.scanSubnet().catch((err) => {
             logger.debug('Periodic subnet scan error:', err.message);
           });
         }
-      }, 15000);
+      }, 30000);
     }
 
     this._updateNotification('LocalShare — scanning', 'Looking for nearby devices on your Wi-Fi…');
@@ -812,8 +925,6 @@ export class LocalShareNode {
     try {
       await NativeBridge.stopMdnsDiscovery();
       await NativeBridge.unregisterMdns();
-      await NativeBridge.stopBleScanning();
-      await NativeBridge.stopBleAdvertising();
     } catch (err) {
       logger.warn('Native discovery teardown error:', err.message);
     }
@@ -857,16 +968,21 @@ export class LocalShareNode {
       if (parts.length !== 4) return;
       const prefix = `${parts[0]}.${parts[1]}.${parts[2]}.`;
 
+      // Probe the last-connected device first for near-instant reconnection.
+      if (this.lastConnectedPeer && this.lastConnectedPeer.address && this.lastConnectedPeer.address !== localIp) {
+        await this._probeSingleHost(this.lastConnectedPeer.address);
+      }
+
       const ips = [];
       for (let i = 1; i <= 254; i++) {
         const ip = `${prefix}${i}`;
-        if (ip !== localIp) {
+        if (ip !== localIp && (!this.lastConnectedPeer || ip !== this.lastConnectedPeer.address)) {
           ips.push(ip);
         }
       }
 
-      // Concurrently probe in batches of 20
-      const batchSize = 20;
+      // Concurrently probe in batches of 40 for fast discovery (~2s full sweep).
+      const batchSize = 40;
       for (let i = 0; i < ips.length; i += batchSize) {
         if (!this.discovering) break;
         const batch = ips.slice(i, i + batchSize);
@@ -880,46 +996,46 @@ export class LocalShareNode {
   }
 
   async _probeSingleHost(ip) {
-    // 1. Probe LocalShare Port 53318
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 900);
-      const res = await fetch(`http://${ip}:${kDefaultPort}/v1/info`, {
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data && (data.deviceId || data.fingerprint)) {
-          this._handlePeerSighting({
-            deviceId: data.deviceId || `ls-${ip}`,
-            displayName: data.displayName || `Device (${ip})`,
-            address: ip,
-            port: data.port || kDefaultPort,
-            platform: data.platform || 'desktop',
-            fingerprint: data.fingerprint || '',
-            useTls: data.useTls === true, // responded on plain HTTP /v1/info
-            discoveryChannel: 'subnet'
+    const probeLocalShare = async () => {
+      for (const candidatePort of [kDefaultPort, 53328]) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 350);
+        try {
+          const res = await fetch(`http://${ip}:${candidatePort}/v1/info`, {
+            signal: controller.signal
           });
-          return;
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (data && (data.deviceId || data.fingerprint)) {
+            this._handlePeerSighting({
+              deviceId: data.deviceId || `ls-${ip}`,
+              displayName: data.displayName || `Device (${ip})`,
+              address: ip,
+              port: data.port || candidatePort,
+              platform: data.platform || 'desktop',
+              fingerprint: data.fingerprint || '',
+              useTls: data.useTls === true,
+              discoveryChannel: 'subnet'
+            });
+            return true;
+          }
+        } catch (err) {
+          logger.debug(`Probe of ${ip}:${candidatePort} failed:`, err);
+        } finally {
+          clearTimeout(timeoutId);
         }
       }
-    } catch (err) {
-      // Host unreachable
-      logger.debug(`Probe of ${ip} failed:`, err);
-    }
+      return false;
+    };
 
-    // 2. Probe LocalSend Port 53317
-    try {
+    const probeLocalSend = async () => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 900);
-      const res = await fetch(`http://${ip}:53317/api/localsend/v2/info`, {
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
+      const timeoutId = setTimeout(() => controller.abort(), 350);
+      try {
+        const res = await fetch(`http://${ip}:53317/api/localsend/v2/info`, {
+          signal: controller.signal
+        });
+        if (!res.ok) return false;
         const data = await res.json();
         if (data && data.alias) {
           this._handlePeerSighting({
@@ -927,19 +1043,22 @@ export class LocalShareNode {
             displayName: data.alias,
             address: ip,
             port: data.port || 53317,
-            // LocalSend speaks only its own v2 API; tag it so send() routes to
-            // _sendLocalSend instead of posting a LocalShare session to port 53317.
             platform: 'localsend',
             deviceType: data.deviceType || 'mobile',
             fingerprint: data.fingerprint || '',
             discoveryChannel: 'subnet'
           });
+          return true;
         }
+      } catch (err) {
+        logger.debug(`LocalSend probe of ${ip} failed:`, err);
+      } finally {
+        clearTimeout(timeoutId);
       }
-    } catch (err) {
-      // Host unreachable
-      logger.debug(`Probe of ${ip} failed:`, err);
-    }
+      return false;
+    };
+
+    await Promise.all([probeLocalShare(), probeLocalSend()]);
   }
 
   /**
@@ -1051,25 +1170,48 @@ export class LocalShareNode {
     this.peerMap.set(targetKey, updated);
 
     if (existing && !replacedKey) {
-      this.events.emit(EngineEventType.PEER_UPDATED, updated);
+      const meaningfulChanged =
+        existing.displayName !== updated.displayName ||
+        existing.address !== updated.address ||
+        existing.port !== updated.port ||
+        existing.platform !== updated.platform ||
+        existing.fingerprint !== updated.fingerprint ||
+        existing.transport !== updated.transport ||
+        existing.endpointId !== updated.endpointId;
+      if (meaningfulChanged) {
+        this.events.emit(EngineEventType.PEER_UPDATED, updated);
+      }
     } else {
       this.events.emit(EngineEventType.PEER_FOUND, updated);
     }
 
     // The live link (clipboard, remote files) needs HTTP, so only LAN peers auto-reconnect.
-    if (this.autoReconnectEnabled && !this.connectedPeer && this.lastConnectedPeer && updated.transport !== 'nearby') {
+    if (this.autoReconnectEnabled && !this.connectedPeer && !this._reconnecting && this.lastConnectedPeer && updated.transport !== 'nearby') {
+      const now = Date.now();
       const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === updated.deviceId) ||
                     (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === updated.fingerprint);
-      if (match) {
-        this.connectToPeer(updated).catch((err) => logger.warn('Auto-reconnect failed:', err));
+      if (match && now >= (this._nextReconnectAt || 0)) {
+        this._reconnecting = true;
+        this.connectToPeer(updated)
+          .catch((err) => {
+            this._nextReconnectAt = Date.now() + 10000;
+            logger.warn('Auto-reconnect failed:', err);
+          })
+          .finally(() => {
+            this._reconnecting = false;
+          });
       }
     }
   }
 
   _handlePeerLost(peerId) {
-    if (this.peerMap.has(peerId)) {
-      const lostPeer = this.peerMap.get(peerId);
-      this.peerMap.delete(peerId);
+    const normalizedId = typeof peerId === 'string' && peerId.startsWith('LocalShare-')
+      ? peerId.slice('LocalShare-'.length)
+      : peerId;
+    const key = this.peerMap.has(peerId) ? peerId : (this.peerMap.has(normalizedId) ? normalizedId : null);
+    if (key) {
+      const lostPeer = this.peerMap.get(key);
+      this.peerMap.delete(key);
       this.events.emit(EngineEventType.PEER_LOST, lostPeer);
     }
   }
@@ -1130,18 +1272,18 @@ export class LocalShareNode {
     this.sendController.cancelTransfer(sessionId);
   }
 
-  retryTransfer(_sessionId) {
-    // Retry triggered by user
+  async retryTransfer(sessionId) {
+    return this.sendController.retryTransfer(sessionId);
   }
 
   respondPinChallenge(deviceId, pin) {
-    this.pairing.evaluate(deviceId, '', pin).catch((err) => {
+    this.pairing.respondToChallenge(deviceId, pin).catch((err) => {
       logger.error('Failed to respond to pin challenge:', err);
     });
   }
 
   rejectPinChallenge(deviceId, _reason) {
-    this.pairing.resetAttempts(deviceId);
+    this.pairing.clearChallenge(deviceId);
   }
 
   /**
@@ -1181,21 +1323,40 @@ export class LocalShareNode {
     if (!peer || !peer.address || !peer.port) {
       throw new Error('Invalid peer for live connection');
     }
-    const res = await fetch(`http://${peer.address}:${peer.port}/v1/live/connect`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
-      body: JSON.stringify({
-        // The code from the PC's QR/PIN screen pairs instantly; without it the PC asks its user.
-        pairingCode: peer.pairingCode || undefined,
-        deviceId: this.selfDevice.deviceId,
-        displayName: this.selfDevice.displayName,
-        fingerprint: this.selfDevice.fingerprint,
-        address: this.selfDevice.address,
-        port: this.selfDevice.port,
-        platform: this.selfDevice.platform,
-        clipboardSync: this.liveClipboardEnabled
-      })
-    });
+    // Make sure our own receiver socket is listening before giving our port to the peer.
+    await this._ensureServerStarted();
+    let callbackToken = '';
+    if (NativeBridge.isAvailable() && typeof NativeBridge.issueLocalAccessToken === 'function') {
+      try {
+        callbackToken = await NativeBridge.issueLocalAccessToken();
+      } catch (err) {
+        logger.warn('Could not mint local callback token:', err.message);
+      }
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 40000) : null;
+    let res;
+    try {
+      res = await fetch(`http://${peer.address}:${peer.port}/v1/live/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
+        body: JSON.stringify({
+          // The code from the PC's QR/PIN screen pairs instantly; without it the PC asks its user.
+          pairingCode: peer.pairingCode || undefined,
+          deviceId: this.selfDevice.deviceId,
+          displayName: this.selfDevice.displayName,
+          fingerprint: this.selfDevice.fingerprint,
+          address: this.selfDevice.address,
+          port: this.selfDevice.port,
+          platform: this.selfDevice.platform,
+          accessToken: callbackToken || undefined,
+          clipboardSync: this.liveClipboardEnabled
+        }),
+        signal: controller ? controller.signal : undefined
+      });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
     if (!res.ok) {
       // The PC forgot this phone or declined it: drop the stale token so the next
       // attempt asks for approval (or uses a fresh code) instead of failing silently.
@@ -1203,15 +1364,24 @@ export class LocalShareNode {
       throw new Error(`Connection rejected by peer: HTTP ${res.status}`);
     }
     const data = await res.json();
-    setPeerAccessToken(peer, typeof data.accessToken === 'string' ? data.accessToken : '');
-    this.connectedPeer = peer;
-    this.refreshPeerLastSeen(peer.deviceId);
+    const resolvedPeer = data && data.device && typeof data.device === 'object'
+      ? {
+        ...peer,
+        deviceId: data.device.deviceId || peer.deviceId,
+        displayName: data.device.displayName || peer.displayName,
+        platform: data.device.platform || peer.platform,
+        port: data.device.port || peer.port
+      }
+      : peer;
+    setPeerAccessToken(resolvedPeer, typeof data.accessToken === 'string' ? data.accessToken : '');
+    this.connectedPeer = resolvedPeer;
+    this.refreshPeerLastSeen(resolvedPeer.deviceId);
     this.lastConnectedPeer = {
-      deviceId: peer.deviceId,
-      displayName: peer.displayName,
-      fingerprint: peer.fingerprint || '',
-      address: peer.address,
-      port: peer.port
+      deviceId: resolvedPeer.deviceId,
+      displayName: resolvedPeer.displayName,
+      fingerprint: resolvedPeer.fingerprint || '',
+      address: resolvedPeer.address,
+      port: resolvedPeer.port
     };
     try {
       await AsyncStorage.setItem('@localshare:last_connected_peer', JSON.stringify(this.lastConnectedPeer));
@@ -1226,12 +1396,12 @@ export class LocalShareNode {
         logger.warn('Failed to set initial clipboard text on live connect:', err);
       }
     }
-    this._startLiveHeartbeat(peer);
+    this._startLiveHeartbeat(resolvedPeer);
     if (NativeBridge.isAvailable()) {
       NativeBridge.startClipboardMonitoring();
     }
-    this.fetchPeerTelemetry(peer).catch((err) => logger.warn('Telemetry fetch failed:', err));
-    this.events.emit('LIVE_STATUS_CHANGED', { connected: true, peer });
+    this.fetchPeerTelemetry(resolvedPeer).catch((err) => logger.warn('Telemetry fetch failed:', err));
+    this.events.emit('LIVE_STATUS_CHANGED', { connected: true, peer: resolvedPeer });
     return data;
   }
 
@@ -1257,6 +1427,7 @@ export class LocalShareNode {
     if (NativeBridge.isAvailable()) {
       NativeBridge.stopClipboardMonitoring();
     }
+    this.pcBootstrap.handleLiveDisconnected();
     this.events.emit('LIVE_STATUS_CHANGED', { connected: false, peer: null });
   }
 
@@ -1266,6 +1437,7 @@ export class LocalShareNode {
     const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
     try {
       const res = await fetch(`http://${peer.address}:${peer.port || 53318}/v1/live/ping`, {
+        headers: peerAuthHeaders(peer),
         signal: controller ? controller.signal : undefined
       });
       if (timeoutId) clearTimeout(timeoutId);
@@ -1287,12 +1459,47 @@ export class LocalShareNode {
 
   _startLiveHeartbeat(peer) {
     if (this.pingIntervalId) clearInterval(this.pingIntervalId);
+    let missed = 0;
     this.pingIntervalId = setInterval(() => {
+      const livePeer = this.connectedPeer || peer;
       if (!this.connectedPeer) return;
-      this._pingConnectedPeer(peer).catch((err) => {
-        logger.debug('Heartbeat check error:', err.message);
-      });
+      // Never tear down the live link or hotspot while a transfer is actively running.
+      const hasActiveTransfer =
+        this.sendController.activeTransfers.size > 0 ||
+        this.receiveController.incomingSessions.size > 0;
+      this._pingConnectedPeer(livePeer)
+        .then((ok) => {
+          if (ok) {
+            missed = 0;
+          } else if (!hasActiveTransfer) {
+            missed += 1;
+            if (missed >= 3 && this.connectedPeer) {
+              missed = 0;
+              this.disconnectLive();
+            }
+          }
+        })
+        .catch((err) => {
+          logger.debug('Heartbeat check error:', err.message);
+        });
     }, 10000);
+  }
+
+  async pushClipboard(text) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    if (!this.connectedPeer || !this.connectedPeer.address) throw new Error('Connect to a PC first to sync clipboard.');
+    const hash = `${value.length}:${value.slice(0, 32)}`;
+    this.lastClipboardHash = hash;
+    this.addClipboardHistory(value, hash, 'local');
+    const res = await fetch(`http://${this.connectedPeer.address}:${this.connectedPeer.port || kDefaultPort}/v1/clipboard`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(this.connectedPeer) },
+      body: JSON.stringify({ text: value, hash, senderDeviceId: this.selfDevice.deviceId, timestamp: Date.now() })
+    });
+    if (!res.ok) throw new Error(`Clipboard sync rejected: HTTP ${res.status}`);
+    this.refreshPeerLastSeen(this.connectedPeer.deviceId);
+    return true;
   }
 
   toggleLiveClipboard() {
@@ -1305,7 +1512,23 @@ export class LocalShareNode {
     return this.liveClipboardEnabled;
   }
 
+  async _loadPairingSettings() {
+    try {
+      const raw = await AsyncStorage.getItem(PAIRING_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          this.pairing.updateSettings(parsed);
+          this.events.emit('PAIRING_SETTINGS_UPDATED', { ...this.pairing.settings });
+        }
+      }
+    } catch (err) { logger.warn('Failed to load pairing settings:', err); }
+  }
+
   updateSettings(newSettings) {
     this.pairing.updateSettings(newSettings);
+    const snapshot = { ...this.pairing.settings };
+    this.events.emit('PAIRING_SETTINGS_UPDATED', snapshot);
+    AsyncStorage.setItem(PAIRING_SETTINGS_KEY, JSON.stringify(snapshot)).catch((err) => logger.warn('Failed to persist pairing settings:', err));
   }
 }

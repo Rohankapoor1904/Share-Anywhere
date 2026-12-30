@@ -6,10 +6,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import PermissionsScreen from '../screens/PermissionsScreen';
 import DevicesScreen from '../screens/DevicesScreen';
-import RadarScreen from '../screens/RadarScreen';
 import ShareHubScreen from '../screens/ShareHubScreen';
 import TransfersScreen from '../screens/TransfersScreen';
-import ReceivedScreen from '../screens/ReceivedScreen';
 import RemoteExplorerScreen from '../screens/RemoteExplorerScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import Icon from '../components/Icon';
@@ -128,8 +126,6 @@ export default function AppNavigator() {
       <Stack.Screen name="Permissions" component={PermissionsScreen} />
       <Stack.Screen name="Main" component={MainTabNavigator} />
       <Stack.Screen name="ShareHub" component={ShareHubScreen} />
-      <Stack.Screen name="Radar" component={RadarScreen} />
-      <Stack.Screen name="Received" component={ReceivedScreen} />
     </Stack.Navigator>
   );
 }

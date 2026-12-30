@@ -37,10 +37,21 @@ function makeRequest(options, postData) {
   });
 }
 
-function listenOnRandomPort(server) {
+function listenOnRandomPort(server, host = '0.0.0.0') {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+    server.listen(0, host, () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server || !server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
   });
 }
 
@@ -405,6 +416,8 @@ describe('Real-Socket Transfer Gateway Integration Tests (§12.2)', () => {
     const commit = await commitFile('sess-stream-bad', 'bad-stream', sha);
     expect(commit.statusCode).toBe(400);
     expect(commit.body.verified).toBe(false);
+    expect(fs.existsSync(path.join(testDir, `bad-stream${protocol.kPartialSuffix}`))).toBe(false);
+    expect(server.activeSessions.has('sess-stream-bad')).toBe(false);
   });
 
   test('streams larger than the declared size, or for unapproved sessions, are refused', async () => {
@@ -446,21 +459,24 @@ describe('Real-Socket Transfer Gateway Integration Tests (§12.2)', () => {
   test('pruneExpiredSessions cancels an idle session and deletes its partial file', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-prune-'));
     const gateway = new TransferGateway({ port: 0, storageDir: dir, sessionTtlMs: 1000 });
-    await gateway.start();
-    const partPath = path.join(dir, `idle-file${protocol.kPartialSuffix}`);
-    fs.writeFileSync(partPath, 'stale bytes');
-    gateway.activeSessions.set('sess-idle', {
-      sessionId: 'sess-idle',
-      files: [{ fileId: 'idle-file', fileName: 'idle.bin', fileSize: 11 }],
-      createdAt: Date.now() - 5000,
-      lastActivityAt: Date.now() - 5000
-    });
+    try {
+      await gateway.start();
+      const partPath = path.join(dir, `idle-file${protocol.kPartialSuffix}`);
+      fs.writeFileSync(partPath, 'stale bytes');
+      gateway.activeSessions.set('sess-idle', {
+        sessionId: 'sess-idle',
+        files: [{ fileId: 'idle-file', fileName: 'idle.bin', fileSize: 11 }],
+        createdAt: Date.now() - 5000,
+        lastActivityAt: Date.now() - 5000
+      });
 
-    expect(gateway.pruneExpiredSessions()).toBe(1);
-    expect(gateway.activeSessions.has('sess-idle')).toBe(false);
-    expect(fs.existsSync(partPath)).toBe(false);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+      expect(gateway.pruneExpiredSessions()).toBe(1);
+      expect(gateway.activeSessions.has('sess-idle')).toBe(false);
+      expect(fs.existsSync(partPath)).toBe(false);
+    } finally {
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('a session is refused with 507 when the requested bytes do not fit', async () => {
@@ -470,89 +486,102 @@ describe('Real-Socket Transfer Gateway Integration Tests (§12.2)', () => {
       storageDir: dir,
       minFreeBytes: Number.MAX_SAFE_INTEGER
     });
-    const port = (await gateway.start()).port;
-    const res = await makeRequest({
-      hostname: '127.0.0.1',
-      port,
-      path: '/v1/session',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    }, new SessionRequest({
-      sessionId: 'sess-nospace',
-      sender: { deviceId: 'client-nospace' },
-      files: [new FileDescriptor({ fileId: 'nospace-file', fileName: 'big.bin', fileSize: 1024, sha256: '' })]
-    }).toJSON());
+    try {
+      const port = (await gateway.start()).port;
+      const res = await makeRequest({
+        hostname: '127.0.0.1',
+        port,
+        path: '/v1/session',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, new SessionRequest({
+        sessionId: 'sess-nospace',
+        sender: { deviceId: 'client-nospace' },
+        files: [new FileDescriptor({ fileId: 'nospace-file', fileName: 'big.bin', fileSize: 1024, sha256: '' })]
+      }).toJSON());
 
-    expect(res.statusCode).toBe(507);
-    expect(res.body.error).toContain('disk space');
-    expect(gateway.activeSessions.has('sess-nospace')).toBe(false);
-    await gateway.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+      expect(res.statusCode).toBe(507);
+      expect(res.body.error).toContain('disk space');
+      expect(gateway.activeSessions.has('sess-nospace')).toBe(false);
+    } finally {
+      await gateway.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('the gateway falls back to the next candidate port when the first is busy', async () => {
     const blocker = http.createServer();
-    const busyPort = await listenOnRandomPort(blocker);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-port-'));
-    const gateway = new TransferGateway({
-      port: busyPort,
-      portCandidates: [busyPort, 0],
-      storageDir: dir
-    });
+    let gateway;
+    try {
+      const busyPort = await listenOnRandomPort(blocker);
+      gateway = new TransferGateway({
+        port: busyPort,
+        portCandidates: [busyPort, 0],
+        storageDir: dir
+      });
 
-    const addr = await gateway.start();
-    expect(addr.port).not.toBe(busyPort);
-    expect(addr.port).toBeGreaterThan(0);
-    await gateway.stop();
-    await new Promise((resolve) => blocker.close(resolve));
-    fs.rmSync(dir, { recursive: true, force: true });
+      const addr = await gateway.start();
+      expect(addr.port).not.toBe(busyPort);
+      expect(addr.port).toBeGreaterThan(0);
+    } finally {
+      if (gateway) await gateway.stop();
+      await closeServer(blocker);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('stop() finishes even while an upload is still in flight', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'localshare-stop-'));
     const gw = new TransferGateway({ port: 0, storageDir: dir });
-    const gwPort = (await gw.start()).port;
-    await makeRequest({
-      hostname: '127.0.0.1',
-      port: gwPort,
-      path: '/v1/session',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    }, new SessionRequest({
-      sessionId: 'sess-stop',
-      sender: { deviceId: 'client-stop' },
-      files: [new FileDescriptor({ fileId: 'stop-file', fileName: 'big.bin', fileSize: 10 * 1024 * 1024, sha256: '' })]
-    }).toJSON());
+    let req;
+    try {
+      const gwPort = (await gw.start()).port;
+      await makeRequest({
+        hostname: '127.0.0.1',
+        port: gwPort,
+        path: '/v1/session',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, new SessionRequest({
+        sessionId: 'sess-stop',
+        sender: { deviceId: 'client-stop' },
+        files: [new FileDescriptor({ fileId: 'stop-file', fileName: 'big.bin', fileSize: 10 * 1024 * 1024, sha256: '' })]
+      }).toJSON());
 
-    // Start a 10 MB stream, send 64 KB, and never finish it.
-    const req = http.request({
-      hostname: '127.0.0.1',
-      port: gwPort,
-      path: '/v1/stream',
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': 10 * 1024 * 1024,
-        [protocol.kHeaderSessionId]: 'sess-stop',
-        'x-file-id': 'stop-file',
-        'x-offset': '0'
-      }
-    });
-    // stop() resets this socket on purpose; record it rather than ignore it.
-    let resetError = null;
-    req.on('error', (err) => { resetError = err; });
-    req.write(crypto.randomBytes(64 * 1024));
-    await new Promise((resolve) => setTimeout(resolve, 200));
+      // Start a 10 MB stream, send 64 KB, and never finish it.
+      req = http.request({
+        hostname: '127.0.0.1',
+        port: gwPort,
+        path: '/v1/stream',
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': 10 * 1024 * 1024,
+          [protocol.kHeaderSessionId]: 'sess-stop',
+          'x-file-id': 'stop-file',
+          'x-offset': '0'
+        }
+      });
+      // stop() resets this socket on purpose; record it rather than ignore it.
+      let resetError = null;
+      req.on('error', (err) => { resetError = err; });
+      req.write(crypto.randomBytes(64 * 1024));
+      await new Promise((resolve) => setTimeout(resolve, 200));
 
-    const started = Date.now();
-    await gw.stop();
-    expect(Date.now() - started).toBeLessThan(2000);
-    req.destroy();
-    expect(resetError === null || typeof resetError.message === 'string').toBe(true);
+      const started = Date.now();
+      await gw.stop();
+      expect(Date.now() - started).toBeLessThan(2000);
+      req.destroy();
+      expect(resetError === null || typeof resetError.message === 'string').toBe(true);
 
-    // What arrived is kept, so the next session can resume from it.
-    expect(fs.existsSync(path.join(dir, `stop-file${protocol.kPartialSuffix}`))).toBe(true);
-    fs.rmSync(dir, { recursive: true, force: true });
+      // What arrived is kept, so the next session can resume from it.
+      expect(fs.existsSync(path.join(dir, `stop-file${protocol.kPartialSuffix}`))).toBe(true);
+    } finally {
+      if (req && !req.destroyed) req.destroy();
+      await gw.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

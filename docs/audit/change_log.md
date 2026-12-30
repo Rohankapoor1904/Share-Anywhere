@@ -1530,3 +1530,290 @@ A receiver that never sees another packet kept session maps, metrics, and `.loca
 - `npm run lint`: exit 0, 0 warnings.
 - `npm test -- --runInBand`: 22/22 suites, 178/178 tests passed.
 - `npm run test:integration -- --runInBand`: 9/9 suites, 78/78 tests passed.
+
+---
+
+## [Windows Verification & Robustness Fix] Port-fallback test socket binding & gateway stop() cleanup
+- **Date**: 2026-12-18
+- **Trigger**: Post-pull verification on Windows failed 2 integration tests (`the gateway falls back to the next candidate port when the first is busy` and `the LocalSend HTTP server falls back to the next candidate port`) and hung Jest due to leaked HTTP server handles.
+
+### Exact Target & Location
+1. **`nodejs-assets/nodejs-project/transfer-gateway.js`**
+   - Lines 276-294: clear `this.server = null` when `start()` rejects after exhausting `portCandidates` or encountering a non-fallback error.
+   - Lines 348-360: guard `stop()` with `if (!this.server || !this.server.listening)` and clear `this.server = null` before closing so `stop()` is idempotent and safe after failed startups.
+2. **`nodejs-assets/nodejs-project/localsend-gateway.js`**
+   - Lines 119-139: clear `this.httpServer = null` and `this.udpSocket = null` in `stop()` and only call `server.close()` when `server.listening` is true.
+   - Lines 168-186: clear `this.httpServer = null` when `startHttpServer()` rejects on exhausted candidates or non-fallback errors.
+3. **`test/integration/transfer.integration.test.js`**
+   - Lines 40-54: updated `listenOnRandomPort(server, host = '0.0.0.0')` to bind wildcard `'0.0.0.0'` (matching `TransferGateway`) and added `closeServer()`.
+   - Lines 457-584: wrapped `pruneExpiredSessions`, `507` disk admission, port-fallback, and `stop()` tests in `try ... finally` blocks so gateways, blocker servers, in-flight requests, and temporary directories are always cleaned up even on assertion failure.
+4. **`test/integration/localsend.integration.test.js`**
+   - Lines 7-23: updated `listenOnRandomPort(server, host = '0.0.0.0')` to bind `'0.0.0.0'` (matching `LocalSendGateway`) and added `closeServer()`.
+   - Lines 147-291: wrapped `buildAnnouncement`, port-fallback, `prepare-upload` `507`, in-flight `cancel`, and `pruneExpiredSessions` tests in `try ... finally` blocks so gateways, blocker servers, upload requests, and temp directories are always cleaned up.
+5. **Documentation**
+   - `BRAIN.md`, `docs/audit/SESSION_HANDOFF.md`: synced verified Windows + Android Gradle JUnit state.
+
+### Why It Was Changed
+On Windows Winsock, a listener on `127.0.0.1:P` and a wildcard listener on `0.0.0.0:P` do not collide with `EADDRINUSE` (unlike Linux). Because the test helper bound `127.0.0.1`, `TransferGateway` and `LocalSendGateway` legally bound `0.0.0.0:P` without triggering fallback, and the subsequent assertion failure skipped `blocker.close()`, leaving Jest hung on open handles. Binding the blocker on `0.0.0.0` tests real wildcard port contention on Windows, Linux, and macOS alike, and `try ... finally` cleanup plus idempotent gateway `stop()` prevents leaked sockets/timers.
+
+### Verification Evidence
+- `npm run type-check`: exit 0.
+- `npm run lint`: exit 0, 0 warnings.
+- `npm test -- --runInBand`: 22/22 suites, 178/178 tests passed.
+- `npm run test:integration -- --runInBand`: 9/9 suites, 78/78 tests passed (clean exit, no open handles).
+- `.\gradlew.bat :app:testDebugUnitTest` (in `android`): BUILD SUCCESSFUL, 5 suites / 17/17 tests passed.
+
+---
+
+## [Feature] Desktop Right-Click Context Menus Across All Items
+- **Date**: 2026-12-18
+- **Trigger**: User requested full right-click context menu actions (copy and item-specific actions) across all items in the Desktop application.
+
+### Exact Target & Location
+1. **`desktop/engine/desktop-node.js`**
+   - Lines 1893-1934: added `POST /api/received/delete` and `POST /api/received/send` confined strictly to `storageDir` via `resolveSafeReceivedFile()`.
+   - Lines 2018-2039: added `resolveSafeReceivedFile(targetPath)` verifying lexical path + `fs.realpathSync.native` sit inside `storageDir` and target a regular file.
+2. **`desktop/main.js`**
+   - Lines 634-642: added `clipboard:writeText` and `clipboard:readText` IPC handlers backed by Electron's `clipboard` module.
+3. **`desktop/preload.js`**
+   - Lines 19-20: exposed `writeClipboardText` and `readClipboardText` on `window.electronAPI`.
+4. **`desktop/public/index.html`**
+   - Lines 948-950: added `#op-context-menu` (`role="menu"`) container.
+5. **`desktop/public/style.css`**
+   - Lines 3566-3677: added `.op-context-menu`, `.op-ctx-header`, `.op-ctx-item`, `.op-ctx-item-hint`, `.is-danger`, and `.op-ctx-separator` styles using theme tokens.
+6. **`desktop/public/app.js`**
+   - Lines 20-24, 55-61, 1072-1078, 1197, 1358, 1370-1371, 1536, 1581, 1629, 1650, 1848, 1912, 1918: stored live metadata caches (`lastSelfInfo`, `lastTransfers`, `lastReceivedFiles`, `lastClipboardHistory`, `lastPairedDevices`), added `data-*` attributes to rendered rows, added SVG icons, and closed context menu before Lightbox on `Escape`.
+   - Lines 2637-3708: implemented universal `contextmenu` dispatcher, viewport-clamped positioning, keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`), and real action menus for remote file/folder cards (single & multi-select, preview, download, copy image/name/path, duplicate on phone, delete), received files (open, preview, show in folder, send to phone, copy image/name/path, delete), transfers, nearby/radar peers, paired devices, clipboard history items, staged files, connected sidebar device, pairing PIN/QR, text inputs (cut/copy/paste/select all), text selections, and files canvas background.
+7. **Tests**
+   - `test/unit/desktopEngine.test.js`: unit test for `resolveSafeReceivedFile()`.
+   - `test/integration/controlApi.integration.test.js`: real-disk & real-socket integration tests for `POST /api/received/delete` and `POST /api/received/send`.
+
+### Verification Evidence
+- `npm run type-check`: exit 0.
+- `npm run lint`: exit 0, 0 warnings.
+- `npm test -- --runInBand`: 22/22 suites, 179/179 tests passed.
+- `npm run test:integration -- --runInBand`: 9/9 suites, 80/80 tests passed.
+
+---
+
+## [Audit & Optimization] Security Hardening, Bug Fixes, Cleanup & Performance (F-01..F-15, OPT-01..OPT-06)
+- **Date**: 2026-12-18
+- **Trigger**: Full repository audit and optimization pass requested by user with live tracker synchronization in `docs/audit/AUDIT_TRACKER.md`.
+
+### Exact Target & Location
+1. **Desktop (`desktop/`)**:
+   - `desktop/engine/desktop-node.js`: Persisted & forwarded per-peer `accessToken` across outbound `/v1/` and proxy endpoints, added `GET /api/remote-fs/stream`, broadcasted `clipboard_sync` from `/api/remote-clipboard/push`, bounded `this.transfers` to 100 entries (`recordTransfer`), converted clipboard monitor & `/api/received` (`listReceivedFilesAsync`) to async I/O, reused `this.httpAgent` in `httpGetFast()`, skipped virtual adapters in `probeSubnet()`, and added 3-miss keep-alive disconnect handling.
+   - `desktop/main.js`: Made `writeLog()` queued and non-blocking via `fs.appendFile`.
+   - `desktop/public/index.html`: Removed unused hidden legacy compatibility DOM block.
+   - `desktop/public/app.js`: Fixed search selectors & reset branch on Transfers/Received/Nearby, switched Lightbox/stream URLs to `/api/remote-fs/stream`, routed manual clipboard send via `/api/remote-clipboard/push`, patched `.op-transfer-row` DOM in-place on `transfer_update` SSE events, and added 3-wide concurrent batch downloads (`runWithConcurrency`).
+2. **Mobile JS & Navigation (`src/`, `package.json`)**:
+   - `src/engine/sendController.js` & `src/components/TransferTile.js`: Added `recentOutgoing` memory & `retryTransfer(sessionId)`, attached `direction: 'send'` to `TRANSFER_FAILED`, and restricted Retry button rendering to outgoing sends.
+   - `src/engine/LocalShareNode.js`: Added `pushClipboard(text)`, `retryTransfer(sessionId)`, `_loadPairingSettings()`/`updateSettings()` AsyncStorage persistence, `peerAuthHeaders` on `_pingConnectedPeer`, gated periodic background `scanSubnet()` when backgrounded or live-connected, and removed duplicate continuous BLE advertising/scanning calls.
+   - `src/engine/receiveController.js`: Excluded synthetic `live-conn-*` approval sessions from `incomingSessions` / `TRANSFER_QUEUED` so live-connect approvals do not pollute the transfer queue.
+   - `src/engine/providers.js`: Synced initial `pairing.settings`, subscribed `ENGINE_STATE_CHANGED` / `PAIRING_SETTINGS_UPDATED`, added `pushClipboard`, guarded `retryTransfer` promise, and wrapped context `value` in `useMemo`.
+   - `src/screens/RemoteExplorerScreen.js`: Memoized `remoteClient` and `gridRowHeight`, routed grid taps via `handlePreview(item)` so videos open native streaming instead of `<Image>`, and configured `FlatList` windowing + `getItemLayout`.
+   - `src/screens/ShareHubScreen.js` & `src/components/iconPaths.js`: Removed `copyTo: 'cachesDirectory'` from file picking, added `chevron-left` icon, and added a top back header.
+   - `src/components/RadarView.js`, `src/screens/DevicesScreen.js`, `src/navigation/AppNavigator.js`, `package.json`: Moved `PeerBlip`/`getPositionForPeer` into `RadarView.js`, deleted dead `RadarScreen.js` and `ReceivedScreen.js`, removed dead routes, and removed unused `nodejs-mobile-react-native` dependency.
+3. **Android Kotlin (`android/app/src/`)**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/ChunkEngine.kt`: Updated `commitFile()` with filename sanitization & collision-safe `uniqueTargetFile()` naming.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt`: Added read-drain fallback in `StreamingSliceRequestBody.writeTo` when `skip()` returns `0`.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferSecurityHelper.kt` & `TransferServerModule.kt`: Added `4 MiB` control-body caps (`413`), canonical `browseRoot()` path confinement (`403`), session/fileId/offset/size validation on `/v1/chunk` and `/v1/file/commit`, `x-localshare-token`/`?token=` authentication + live-connect approval/token persistence, dedicated `LocalShare-Accept` thread + 16-worker pool + `POST /v1/cancel` + 10-min TTL pruning, 30s category-counts cache, and zero-stat fast path in `queryMediaStoreEntries`.
+4. **Tests & Tracker**:
+   - Created `docs/audit/AUDIT_TRACKER.md` and `android/app/src/test/java/com/rohan/localshare/TransferSecurityHelperTest.kt`.
+   - Extended `test/unit/desktopEngine.test.js`, `test/unit/sendController.test.js`, `test/unit/node.test.js`, `test/integration/controlApi.integration.test.js`, and `android/app/src/test/java/com/rohan/localshare/ChunkEngineTest.kt`.
+
+### Verification Evidence
+- `npm run type-check`: exit 0.
+- `npm run lint`: exit 0, 0 warnings.
+- `npm test -- --runInBand`: 22/22 suites passed, 185/185 unit tests passed.
+- `npm run test:integration -- --runInBand`: 9/9 suites passed, 81/81 integration tests passed.
+- `.\gradlew.bat :app:testDebugUnitTest` (in `android`): BUILD SUCCESSFUL, 6 suites / 21 tests passed, 0 failures, 0 skipped.
+
+
+## [Deep Audit Batch 1] Speed, Discovery, Connection & Critical Security Fixes
+- **Date**: 2026-12-19
+- **Report**: `docs/audit/DEEP_AUDIT_REPORT_2026-12-19.md`
+- **Status**: IMPLEMENTED & VERIFIED (JS/Node/Integration/Gradle JUnit green; device E2E pending)
+
+### Entry 2026-12-19.1: Android Transfer, Hashing, Nearby & Discovery Hardening
+1. **Exact Targets**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` (`thumbnailCache` `sizeOf()` + `lastModified` key, `wifiLockSync`, `inFlightSessions` pruner guard, HTTP/1.1 keep-alive loop, `BufferedOutputStream`, 256 KB Range + `WifiLock`, 8 KB/100 header caps, `/v1/stream` negative `Content-Length` check, `/v1/file/commit` auth-first + 404/64-char SHA + corrupted `.part` delete, `/v1/fs/download` CRLF sanitization)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt` (`wifiLockSync`, `FileInputStream.channel.position(offset)` seek + 256 KB buffer, `verified` fail-closed default `false`, `downloadUrlToFile` path sanitization + canonical confinement)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/ChunkEngine.kt` (per-file locks, 256 KB stream buffer, `readChunk` loop, lock cleanup on `commitFile`)
+   - `android/app/src/main/java/com/rohan/localshare/crypto/HashingModule.kt` (2-thread executor + `invalidate()`, 150 ms event throttle, 512 KB buffer, single `openFileDescriptor` open)
+   - `android/app/src/main/java/com/rohan/localshare/nearby/NearbyModule.kt` (2-thread executor, atomic `incoming.remove`, `wifiLockHolders` set, `invalidate()` incoming cleanup + `shutdownNow()`)
+   - `android/app/src/main/java/com/rohan/localshare/discovery/BleDiscoveryModule.kt` (primary/scanResponse 31-byte split + UTF-8-safe truncation, API 31+ permission checks + `SecurityException` guards, `onScanFailed` event/cleanup, `invalidate()`)
+   - `android/app/src/main/java/com/rohan/localshare/discovery/NsdDiscoveryModule.kt` (`serviceNameToDeviceId` map for `PeerLost`, `discoveryGeneration`, 5s resolve timeout, dedup set, `@Volatile` fields, routable IPv4 filtering, `invalidate()`)
+2. **Verification Evidence**: `android\gradlew.bat :app:testDebugUnitTest` → `BUILD SUCCESSFUL`.
+
+### Entry 2026-12-19.2: Desktop, Gateway & React Native JS Engine/UI Fixes
+1. **Exact Targets**:
+   - `nodejs-assets/nodejs-project/transfer-gateway.js` (`/v1/fs/thumbnail` blocks video/non-image & >5 MB raw streams, adds `nosniff`)
+   - `desktop/engine/desktop-node.js` (split `controlAgent`/`mediaAgent`/`transferAgent`, proxy timeouts/abort/`proxyRes.on('error')`/header allowlist + sandbox CSP, `pullRemoteFile` random ID + `.part` + `res.complete`/size check + atomic rename + `received_updated`, `httpGetFast`/`httpRequest` 4 MB cap & stream error cleanup, log token redaction, parallel subnet probe + VPN filter + `localIp` refresh + `pruneStalePeers()` + `userDisconnected` reset + keep-alive re-entrancy guard)
+   - `desktop/public/app.js` (`selectPeer(null)` guard, `peer_lost` SSE listener)
+   - `src/engine/LocalShareNode.js` (suppress `lastSeen`-only `PEER_UPDATED`, throttle `_updateProgressNotification`, fix `respondPinChallenge`/`rejectPinChallenge`, fix `onClipboardChanged` null capture, add `NetInfo.addEventListener`, parallel subnet probe + `clearTimeout` in `finally`, auto-reconnect backoff, `PeerLost` prefix fallback, `disconnectLive()` hotspot teardown, heartbeat cleanup/missed-ping disconnect)
+   - `src/engine/providers.js` (150 ms `TRANSFER_PROGRESS` throttle, bounded in-memory `transfers`, move `AsyncStorage.setItem` outside updater)
+   - `src/engine/sendController.js` (`_sendLocalSend` index matching + `protocol: 'http'`)
+   - `src/screens/RemoteExplorerScreen.js` (`Range: bytes=0-19999` preview fetch)
+   - `src/screens/DevicesScreen.js` (`scanLockRef` QR debounce)
+2. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 185/185), `npm run test:integration -- --runInBand` (9/9, 81/81).
+
+
+## [Deep Audit Batch 2] Offline-PC, FGS, Approvals, Multi-File State & Desktop Security
+- **Date**: 2026-12-19
+- **Report**: `docs/audit/DEEP_AUDIT_REPORT_2026-12-19.md`
+- **Status**: IMPLEMENTED & VERIFIED (JS/Node/Integration/Gradle JUnit green; device E2E pending)
+
+### Entry 2026-12-19.3: Batch 2 Changes
+1. **Android**:
+   - `android/app/src/main/java/com/rohan/localshare/bootstrap/LocalHotspot.kt` (start-time `onStopped()` error callback, interruptible `ipPollThread`, 8s `IP_WAIT_MS`)
+   - `android/app/src/main/java/com/rohan/localshare/bootstrap/OfflinePcModule.kt` (`main.post` in `onStartSuccess`, reject `pendingStart` in `stopInternal()`, zeroize `sessionKey`, cap `fp` & enforce `infoBytes <= 512`)
+   - `android/app/src/main/java/com/rohan/localshare/service/TransferForegroundService.kt` (WakeLock renewal, `onTimeout(startId: Int)`, direct `NotificationManagerCompat.notify()` in `updateProgress()`)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` (overflow-safe `readChunkedBody()`, reject duplicate accepted `sessionId`, remove rejected sessions, emit `IncomingSessionTimeout`)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt` (clamp `chunkSize`, `"$sessionId:$fileId"` cancel flags + prefix match in `cancelSession()`, suppress `SendFailed` on cancel)
+2. **React Native JS**:
+   - `src/engine/receiveController.js` (`pendingApprovals` tracking, avoid clobbering PIN `challenge`, emit `TRANSFER_QUEUED` on manual accept)
+   - `src/engine/LocalShareNode.js` (prevent per-file native `onSendFinished`/`onSendFailed` from completing/double-failing multi-file sessions)
+   - `src/engine/nearbyController.js` (`_maybeVerify` checks `cancelled`/`finished` and removes saved file)
+3. **Desktop**:
+   - `desktop/engine/offline-session.js` & `desktop/engine/wifi-join.js` (shared `cancelled` flag, prefer connected adapter, preserve `this.joined` on delete error)
+   - `desktop/main.js` (`setWindowOpenHandler`/`will-navigate` origin guard, `isFile()` check + block executable launch in `shell:openItem`)
+   - `desktop/engine/desktop-node.js` (`/api/received/file` `nosniff` + `CSP: sandbox` + `attachment` for active types, `isSafeProxyTarget` on thumbnail/stream proxies, `const net = require('net')`)
+   - `desktop/public/app.js` (keep `stagedFiles` when send throws)
+4. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 185/185), `npm run test:integration -- --runInBand` (9/9, 81/81), `android\gradlew.bat :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+
+
+## [Deep Audit Batch 3] Data Integrity, Socket Cleanup, Timeout Dismissal & Desktop Hardening
+- **Date**: 2026-12-19
+- **Report**: `docs/audit/DEEP_AUDIT_REPORT_2026-12-19.md`
+- **Status**: IMPLEMENTED & VERIFIED (JS/Node/Integration/Gradle JUnit green; device E2E pending)
+
+### Entry 2026-12-19.4: Batch 3 Changes
+1. **Android**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/ChunkEngine.kt` (`writeChunkFromStream` throws `EOFException` on short read)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` (`activeSockets` close in `stopServer()`, `startServer(0)` returns bound port, `/v1/session` `fileId` validation + active cross-session collision guard, `/v1/chunk` 64-bit `contentLengthLong`, `visitedDirs` `canonicalPath`, server-side SHA-256 on `POST /v1/clipboard`, `@Volatile lastClipboardHash`)
+   - `android/app/src/main/java/com/rohan/localshare/storage/StorageModule.kt` (`@Volatile lastWrittenHash`, `invalidate()` unregisters `clipListener`)
+2. **React Native JS**:
+   - `src/native/NativeEvents.js`, `src/engine/LocalShareNode.js`, `src/engine/providers.js` (wired `IncomingSessionTimeout` -> `PIN_CHALLENGE_DISMISSED` to clear stuck approval dialogs)
+3. **Desktop**:
+   - `desktop/engine/desktop-node.js` (dropped port-less `ip:${ip}` key in `peerTokenKeys()`, `mode: 0o600` on `stateFile`, applied `isSafeProxyTarget` across `/api/remote-fs/{list,copy,delete,pull,thumbnail,stream}`, `/api/live/connect`, `/api/remote-clipboard/push`)
+   - `desktop/main.js` (guarded `mainWindow.isDestroyed()`, safe `JSON.stringify` in `writeLog()`, `bluetoothSelectCallback('')` on window close)
+4. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 185/185), `npm run test:integration -- --runInBand` (9/9, 81/81), `android\gradlew.bat :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+
+
+## [Deep Audit Batch 4] Buffer, Range, Overflow, Screen Races & UI Polish
+- **Date**: 2026-12-19
+- **Report**: `docs/audit/DEEP_AUDIT_REPORT_2026-12-19.md`
+- **Status**: IMPLEMENTED & VERIFIED (JS/Node/Integration/Gradle JUnit green; device E2E pending)
+
+### Entry 2026-12-19.5: Batch 4 Changes
+1. **Android**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` (256 KB buffer in `copyRecursive()`, case-insensitive `bytes=` + RFC 9110 suffix-Range parsing in `streamFsFile()`)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/ChunkEngine.kt` (overflow-safe `computeChunkCount()`)
+   - `android/app/src/main/java/com/rohan/localshare/storage/StorageModule.kt` (`file.absolutePath` ID instead of 32-bit `hashCode()`)
+2. **React Native UI**:
+   - `src/screens/RemoteExplorerScreen.js` (`reqIdRef` sequence guards on `loadStorage`/`loadCategory`/`performSearch` + `setLoadError('')` in `performSearch`)
+   - `src/screens/TransfersScreen.js` (unique `keyExtractor` for received files & clipboard history)
+   - `src/screens/DevicesScreen.js` (`manual-${host}-${port}` ID alignment + include `platform === 'unknown'` in 6-digit code lookup)
+3. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 185/185), `npm run test:integration -- --runInBand` (9/9, 81/81), `android\gradlew.bat :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+
+
+## [Deep Audit Batch 5] `SEC-07` Per-Session Auth Token, CORS Removal & `SEC-01` Hardening
+- **Date**: 2026-12-19
+- **Report**: `docs/audit/DEEP_AUDIT_REPORT_2026-12-19.md`
+- **Status**: IMPLEMENTED & VERIFIED (JS/Node/Integration/Gradle JUnit green; full TLS transport migration & device E2E pending)
+
+### Entry 2026-12-19.6: Batch 5 Changes
+1. **Android**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` (issues 24-byte `sessionToken` on `/v1/session` accept, enforces constant-time `x-localshare-session-token` on `/v1/stream`, `/v1/chunk`, `/v1/file/commit`, `/v1/cancel`, cleans up on close, drops wildcard `Access-Control-Allow-Origin: *`, adds `X-Content-Type-Options: nosniff`)
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt` (fail-closed `createPinnedClient`, forwards `sessionToken` header on `/v1/stream`, `/v1/chunk`, `/v1/file/commit`)
+   - `android/app/src/main/java/com/rohan/localshare/crypto/EphemeralCertModule.kt` (replaced fake `BEGIN CERTIFICATE` wrapper with wrapped `PUBLIC KEY` SPKI PEM; removed unused imports)
+2. **RN & Desktop**:
+   - `src/native/NativeBridge.js`, `src/engine/sendController.js`, `desktop/engine/desktop-node.js` (capture `sessionToken` from `/v1/session` response and send `x-localshare-session-token` on stream/chunk/commit/cancel)
+3. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 185/185), `npm run test:integration -- --runInBand` (9/9, 81/81), `android\gradlew.bat :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+
+
+## [Critical Transfer Robustness Pass — Step 1] Post-Connection Failure Root Causes Fixed
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED & VERIFIED (type-check, lint, 22/22 unit, 9/9 integration, Android Gradle `:app:testDebugUnitTest` green; physical device/APK/EXE rebuild pending)
+
+### Entry 2026-12-30.1: Step 1 Critical Fixes
+1. **Android Kotlin**:
+   - `android/app/src/main/java/com/rohan/localshare/crypto/EphemeralCertModule.kt`: persisted RSA-2048 identity keypair in `AndroidKeyStore` (`localshare_identity_key`) with in-memory fallback so peer fingerprint stays stable across restarts (prevents `TrustMismatchError`).
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt`: forwarded `x-localshare-session-token` and added `wifiLock` in `uploadChunkFromUri`; raised timeouts (`writeTimeout` 120s, `readTimeout` 180s) for large commit hashing; added `cancelFlag` check in `sendFileStream` prefix-hash loop; updated `downloadUrlToFile` to stream into `.localshare.part`, validate `Content-Length`, deduplicate filenames, atomically rename, delete partial on failure, and trigger `MediaScannerConnection.scanFile`.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`: added `remainingFileIds` to `SessionMetrics` so multi-file commits keep progress metrics until the last file finishes and clean up `activeSessions` / `sessionTokens` immediately on final commit or failed hash; emitted `remainingFiles` on `FileReceived`; added `PendingIntent` on `showIncomingRequestNotification` to open `MainActivity`.
+   - `android/app/src/main/java/com/rohan/localshare/storage/StorageModule.kt`: added `getFileSize(fileUri)` resolving `content://` and `file://` sizes via `ContentResolver` / `File.length()`.
+2. **React Native JS & UI**:
+   - `src/native/NativeBridge.js`: exposed `getFileSize(fileUri)`.
+   - `src/screens/ShareHubScreen.js`: resolved real file size via `NativeBridge.getFileSize()` when `DocumentPicker` returns `0`/`null`.
+   - `src/engine/sendController.js`: added `fetchWithTimeout()` (`AbortController` timeouts: 45s session/prepare, 60s chunk, 120s commit/upload); resolved missing `fileSize` natively before handshake; URL-encoded LocalSend upload query params.
+   - `src/engine/receiveController.js`: honored `PairingEngine` result strictly (no `autoAcceptAll` override of lockouts/trust mismatch); routed desktop pinless `challenge` to direct `approve` dialog; tracked `remainingFileIds` so multi-file incoming sessions stay active until all files finish.
+   - `src/engine/LocalShareNode.js`: added 40s timeout on `connectToPeer`; paused heartbeat disconnect/hotspot teardown while active send/receive transfers are in flight.
+3. **Desktop & Node Gateway**:
+   - `desktop/engine/desktop-node.js`: scoped `fileId` as `${sessionId}-file-${i + 1}` in `sendViaLocalShare`; added timeouts (45s session/prepare, 60s chunk, 120s commit/upload); verified `commitRes.body.verified === true`; posted `/v1/cancel` with `x-localshare-session-token` on send failure; increased `connectToLivePeer` timeout to 40s via optional `timeoutMs` param on `remotePostJson`; cleared `transferGateway.connectedPeer` in `onLiveDisconnected`; skipped ping teardown during active transfers; waited for `remainingFiles <= 0` in `onFileReceived`; switched `sendViaLocalSend` advertised protocol to `'http'`.
+   - `nodejs-assets/nodejs-project/transfer-gateway.js`: tracked `remainingFileIds` per session, emitted `remainingFiles` in `onFileReceived`, cleaned up `activeSessions` / `sessionMetrics` when done, and deleted corrupt `.localshare.part` on hash mismatch.
+4. **Tests Added**:
+   - `test/unit/receiveController.test.js`: multi-file `handleFileReceived` session lifecycle test.
+   - `test/unit/desktopEngine.test.js`: real local HTTP server test verifying session-scoped `fileId`, unverified commit rejection, and `/v1/cancel` with `x-localshare-session-token`.
+   - `test/integration/transfer.integration.test.js`: verified corrupt commit removes `.localshare.part` and frees `activeSessions`.
+5. **Verification Evidence**: `npm run type-check` (exit 0), `npm run lint` (exit 0), `npm test -- --runInBand` (22/22 suites, 187/187 passed), `npm run test:integration -- --runInBand` (9/9 suites, 81/81 passed), `android\gradlew.bat :app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
+
+
+## [Discovery, Offline Nearby & Mutual QR Live-Connect Pass]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED & VERIFIED (type-check, lint, 22/22 unit, 9/9 integration, Android Gradle `:app:testDebugUnitTest` green; fresh APK/EXE build & physical 2-phone radio tests pending)
+
+### Entry 2026-12-30.2: Offline Discovery, QR Mutual Sync & Fast Discovery Fixes
+1. **Offline Phone-to-Phone Discovery (No Shared Wi-Fi)**:
+   - `android/app/src/main/AndroidManifest.xml`: removed `usesPermissionFlags="neverForLocation"` from `NEARBY_WIFI_DEVICES` and `BLUETOOTH_SCAN` and removed `maxSdkVersion="32"` from `ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION` so OEM Android 12–14 devices stop filtering Nearby BLE/Wi-Fi advertisements.
+   - `src/utils/permissions.js`: request `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` on all Android API levels (required for unfiltered `BLUETOOTH_SCAN` / Nearby).
+   - `android/app/src/main/java/com/rohan/localshare/nearby/NearbyModule.kt`: switched `STRATEGY` from `P2P_POINT_TO_POINT` to `P2P_CLUSTER` for reliable simultaneous M-to-N advertise+discover; reported `bluetoothOn` and `locationOn` in `isSupported()`.
+   - `src/engine/nearbyController.js`: updated `checkSupport()` return shape with `bluetoothOn`/`locationOn`; ran `startAdvertising()` and `startDiscovery()` concurrently via `Promise.allSettled()` so one error does not abort the other.
+   - `src/engine/LocalShareNode.js` & `src/screens/DevicesScreen.js`: surfaced actionable `nearbyError` banner (Bluetooth/Location/permission guidance) instead of silently swallowing Nearby errors; retried `_initNearby()` on `AppState` `'active'` when Bluetooth/Location is turned on.
+2. **Mutual QR Live-Connect State Sync**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` & `src/native/NativeBridge.js`: added `issueLocalAccessToken()` so outbound `connectToPeer()` hands over a callback token (mutual authentication for ping, telemetry, clipboard, remote FS).
+   - `src/engine/receiveController.js`: routed ALL pinless `live-conn-*` requests (phone-to-phone and PC-to-phone) to direct `mode: 'approve'` instead of a display-only PIN deadlock.
+   - `src/engine/LocalShareNode.js`: started heartbeat on `onLivePeerConnected`, refreshed local IP in `start()` (prevents `127.0.0.1` QR payload), sent `accessToken` in `/v1/live/connect`, and merged returned `data.device` into `resolvedPeer`.
+   - `src/engine/providers.js`: kept `nodeInstance.connectedPeer || peer` in `connectToPeer` and synced `nearbyState` fallback fields.
+   - `src/screens/DevicesScreen.js`: preserved `parsed.platform || 'desktop'` on QR scan instead of hardcoding `'desktop'`.
+   - `desktop/engine/desktop-node.js`: refreshed `this.localIp` inside `/api/self` and `connectToLivePeer` so PC QR codes never carry a stale IP after network changes.
+3. **Faster LAN & Offline Discovery**:
+   - `src/engine/LocalShareNode.js`: launched mDNS, Nearby, and subnet scan concurrently in `startDiscovery()`; probed `lastConnectedPeer.address` first; increased mobile subnet batch size `20 -> 40` and lowered probe timeout `500ms -> 350ms`.
+   - `desktop/engine/desktop-node.js`: probed `lastConnectedPeer.address` first; increased batch size `32 -> 48`, lowered timeout `500ms -> 350ms`, and lowered unconnected sweep interval `20s -> 15s`.
+4. **Tests & Verification**:
+   - Added `test/unit/receiveController.test.js` regression test for phone-to-phone `live-conn-*` direct approval.
+   - `npm run type-check`: exit 0; `npm run lint`: exit 0; `npm test -- --runInBand`: **22/22 suites, 188/188 passed**; `npm run test:integration -- --runInBand`: **9/9 suites, 81/81 passed**; `android\gradlew.bat :app:testDebugUnitTest`: **`BUILD SUCCESSFUL`**.
+
+
+## [PC Remote Phone Categories Fix — Callback Token & Error Forwarding]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED, TESTED & DESKTOP REBUILT (fresh Windows `.exe` + Setup installer ready)
+
+### Entry 2026-12-30.3: Preserve Inbound Phone Callback Token for PC Remote Files
+1. **Root Cause**: When a phone connected to the PC (QR scan / code / auto-reconnect), it sent `accessToken` in the `POST /v1/live/connect` body, but `TransferGateway` dropped `body.accessToken` before invoking `onLiveConnected`. The PC then called `/v1/fs/categories`, `/v1/fs/category-counts`, `/v1/fs/search`, and `/v1/fs/list` without `x-localshare-token`, causing Android to return `401 Unauthorized`, which `httpGetFast` silently collapsed into `{ entries: [] }` (showing zero files in Recent, WhatsApp, Photos, etc.).
+2. **Fixes**:
+   - `nodejs-assets/nodejs-project/transfer-gateway.js`: extracted `body.accessToken` and passed `{ accessToken: callbackToken }` as the 2nd argument to `onLiveConnected(peerInfo, meta)` (updated JSDoc signature).
+   - `desktop/engine/desktop-node.js`: saved `meta.accessToken` via `this.rememberPeerAccessToken(merged, callbackToken)` in `onLiveConnected` (without exposing it to SSE/state); added optional `timeoutMs` parameter on `remoteGetJson()`; switched `/api/remote-categories`, `/api/remote-category-counts`, and `/api/remote-search` to `remoteGetJson(..., 30000)` with `isSafeProxyTarget()` validation so real HTTP status codes (e.g., `401`) propagate instead of silently faking empty lists.
+   - `desktop/public/app.js`: checked `!res.ok` in `loadCategory()` so real errors render clearly instead of showing empty categories.
+3. **Tests & Rebuild**:
+   - Added real-socket integration test in `test/integration/controlApi.integration.test.js` covering full `DesktopEngine.start()` → `POST /v1/live/connect` with callback token → `/api/remote-categories` (`200`) → `/api/remote-category-counts` (`200`) → cleared token (`401`).
+   - Verified: `npm run lint` (exit 0), `npm test -- --runInBand` (22/22, 188/188 passed), `npm run test:integration -- --runInBand` (9/9, 82/82 passed), `node ./scripts/build_desktop.js` (`LocalShare.exe` 168.84 MB), `node ./scripts/build_installer.js` (`LocalShare-Setup-1.2.84.exe` 103.79 MB).
+
+
+## [Android Receiver Server Startup Fix — `ECONNREFUSED :53318`]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED, TESTED & REBUILT (Android Release APKs + Windows `.exe` & installer ready)
+
+### Entry 2026-12-30.4: Unblock & Harden Android TransferServer Startup
+1. **Root Cause**: Screenshot showed `connect ECONNREFUSED 10.168.210.110:53318` and live TCP probing confirmed both `53318` and `53328` were closed on the phone. `LocalShareNode.start()` awaited `ensureNotificationPermission()` and `requestDiscoveryPermissions()` (plus cert generation) *before* calling `NativeBridge.startServer()`, while `DevicesScreen` simultaneously called `requestDiscoveryPermissions()` on mount (no in-flight guard on Android `requestMultiple()`). That left the Android HTTP server stopped, causing: (a) PC showing 0 files after QR connect, (b) PC not seeing the phone on hotspot, and (c) phone-to-phone QR scans failing with "not on same Wi-Fi".
+2. **Fixes**:
+   - `src/utils/permissions.js`: added in-flight promise guards (`inflightNotificationPerm`, `inflightDiscoveryPerm`) so concurrent permission calls share one dialog instead of hanging Android 12–14+.
+   - `src/engine/LocalShareNode.js`: added `_ensureServerStarted()` and invoked it **first** inside `start()` (before permissions and cert generation), as well as in `startDiscovery()`, `connectToPeer()`, and `AppState 'active'`; moved `NativeEvents.subscribeAll()` immediately after server start; removed duplicate `ensureNotificationPermission()` call; probed both `53318` and `53328` in `_probeSingleHost()`.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`: verified `!existing.isClosed && existing.isBound` in `startServer()`, wrapped `receiveBufferSize` in `try/catch` for OEM safety, and cleared `isRunning = false` in `acceptThread` `finally` if the socket exits.
+   - `desktop/engine/desktop-node.js`: probed fallback port `53328` in `probeSingleIp()`.
+   - `src/screens/DevicesScreen.js`: rejected `127.0.0.1` / `0.0.0.0` QR payloads clearly and distinguished `ECONNREFUSED` / timeout errors in `connectSafely()`.
+3. **Verification & Rebuilt Artifacts**:
+   - `build_release.ps1` (Anti-Fake audit clean, `eslint`, `tsc --noEmit`, unit & integration tests, `assembleRelease`): **`BUILD SUCCESSFUL`** (2m 22s).
+   - `app-arm64-v8a-release.apk` (18.71 MB, SHA256: `79EA1E9F6C319BC92A198D259F338E1B5B1A55B572BABDAC20AE406838EF4A2C`).
+   - `app-universal-release.apk` (38.45 MB, SHA256: `197E0E998F00A77B6BB7802ABD28C1A4B56A327DAB60D85E2AC045D99AF3C28A`).
+   - `LocalShare.exe` (168.84 MB) & `LocalShare-Setup-1.2.84.exe` (103.79 MB) rebuilt.
