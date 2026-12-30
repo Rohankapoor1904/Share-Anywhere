@@ -177,3 +177,11 @@
    - `build.gradle`, `app/build.gradle`, `settings.gradle`, `gradle.properties`, `AndroidManifest.xml`, `strings.xml`, `styles.xml`
 7. **Windows Packaging & Verification**:
    - `build_release.ps1`, `build_pc.ps1`, `.github/workflows/ci.yml`
+
+## TLS + PIN Pairing (ported onto main)
+- Android serves plain HTTP on 53318 and pinned TLS on **53329** (`TransferServerModule.SECURE_PORT`), both sharing `handleClient`. `/v1/info` advertises `securePort`; `useTls` is true when bound.
+- TLS identity = persistent AndroidKeyStore key `localshare_identity_key`; fingerprint = `SHA256:` of SPKI DER. `EphemeralCertModule.createServerSocket(port)` returns null on fallback so plain HTTP still works.
+- Discovery carries `securePort` via mDNS TXT (`_localshare._tcp`) and subnet `/v1/info`.
+- Sender (`sendController`) uses `https://<peer>:<securePort>` + `x-expected-fingerprint` when `peer.securePort>0 && peer.fingerprint`; otherwise plain HTTP.
+- PIN flow: receiver answers `/v1/session` with `{accepted:false, reason:'pin_required'|'invalid_pin'}`; sender parks the send (`pendingSends`) and emits `PIN_CHALLENGE_REQUESTED {mode:'enter', direction:'send'}`; `submitSendPin` retries with `pin`. Desktop senders keep the approve dialog (`isPinlessApproval`).
+- Kotlin is not compiled in the agent environment (no JDK/Android SDK); verify with `expo run:android`.

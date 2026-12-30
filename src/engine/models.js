@@ -9,6 +9,7 @@ export class DeviceInfo {
     this.displayName = String(data.displayName || 'Unknown');
     this.address = String(data.address || '0.0.0.0');
     this.port = typeof data.port === 'number' ? data.port : kDefaultPort;
+    this.securePort = typeof data.securePort === 'number' ? data.securePort : 0;
     this.fingerprint = String(data.fingerprint || '');
     this.platform = String(data.platform || 'unknown');
     this.protocolVersion = typeof data.protocolVersion === 'number' ? data.protocolVersion : kProtocolVersion;
@@ -29,6 +30,7 @@ export class DeviceInfo {
       displayName: this.displayName,
       address: this.address,
       port: this.port,
+      securePort: this.securePort,
       fingerprint: this.fingerprint,
       platform: this.platform,
       protocolVersion: this.protocolVersion,

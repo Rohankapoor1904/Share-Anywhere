@@ -270,7 +270,8 @@ export class LocalShareNode {
           displayName: cleanName,
           fingerprint: this.selfDevice.fingerprint,
           platform: this.selfDevice.platform,
-          port: String(this.selfDevice.port)
+          port: String(this.selfDevice.port),
+          securePort: String(this.selfDevice.securePort || 0)
         }).catch((err) => logger.warn('Failed refreshing mDNS name:', err.message));
       }
     }
@@ -327,6 +328,9 @@ export class LocalShareNode {
           const bound = await NativeBridge.startServer(candidate);
           const actual = typeof bound === 'number' ? bound : Number(bound && bound.port);
           this.selfDevice.port = Number.isFinite(actual) && actual > 0 ? actual : candidate;
+          this.selfDevice.securePort = typeof bound === 'object' && bound
+            ? Number(bound.securePort) || 0
+            : 0;
           this.serverStarted = true;
           this.serverError = '';
           NativeBridge.updateDeviceInfo({
@@ -874,7 +878,8 @@ export class LocalShareNode {
             displayName: this.selfDevice.displayName,
             fingerprint: this.selfDevice.fingerprint,
             platform: this.selfDevice.platform,
-            port: String(this.selfDevice.port)
+            port: String(this.selfDevice.port),
+            securePort: String(this.selfDevice.securePort || 0)
           });
         } else {
           logger.warn('Skipping mDNS advertisement because the transfer server is not running');
@@ -1012,6 +1017,7 @@ export class LocalShareNode {
               displayName: data.displayName || `Device (${ip})`,
               address: ip,
               port: data.port || candidatePort,
+              securePort: Number(data.securePort) || 0,
               platform: data.platform || 'desktop',
               fingerprint: data.fingerprint || '',
               useTls: data.useTls === true,
@@ -1129,6 +1135,8 @@ export class LocalShareNode {
     // and a Nearby sighting only records the endpoint as a fallback. A LAN sighting of a
     // Nearby-only peer upgrades it to LAN and keeps the endpoint.
     let patch = { ...rawPeer, deviceId: targetKey };
+    // mDNS TXT values arrive as strings; normalize the TLS port for DeviceInfo.
+    if (patch.securePort !== undefined) patch.securePort = Number(patch.securePort) || 0;
     if (existing && targetKey === existingKey && existing.platform !== 'localsend' && rawPeer.platform === 'localsend') {
       patch = {
         deviceId: existingKey,
@@ -1174,6 +1182,7 @@ export class LocalShareNode {
         existing.displayName !== updated.displayName ||
         existing.address !== updated.address ||
         existing.port !== updated.port ||
+        existing.securePort !== updated.securePort ||
         existing.platform !== updated.platform ||
         existing.fingerprint !== updated.fingerprint ||
         existing.transport !== updated.transport ||
@@ -1280,6 +1289,15 @@ export class LocalShareNode {
     this.pairing.respondToChallenge(deviceId, pin).catch((err) => {
       logger.error('Failed to respond to pin challenge:', err);
     });
+  }
+
+  /** Retry an outgoing send with the PIN the receiver displayed. */
+  async submitSendPin(deviceId, pin) {
+    return this.sendController.submitPin(deviceId, pin);
+  }
+
+  cancelSendPin(deviceId) {
+    this.sendController.cancelPendingPin(deviceId);
   }
 
   rejectPinChallenge(deviceId, _reason) {

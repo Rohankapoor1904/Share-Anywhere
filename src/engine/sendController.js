@@ -147,6 +147,26 @@ export class SendController {
     this.activeTransfers = new Map();
     /** @type {Map<string, { peer: object, files: Array<object> }>} */
     this.recentOutgoing = new Map();
+    /** @type {Map<string, { peer: object, files: Array<object> }>} deviceId -> send awaiting a PIN */
+    this.pendingSends = new Map();
+  }
+
+  /**
+   * Retry a send the receiver answered with a PIN challenge.
+   * @param {string} deviceId
+   * @param {string} pin
+   */
+  async submitPin(deviceId, pin) {
+    const pending = this.pendingSends.get(deviceId);
+    if (!pending) {
+      throw new Error(`No pending send awaiting a PIN for ${deviceId}`);
+    }
+    this.pendingSends.delete(deviceId);
+    return this.send(pending.peer, pending.files, { pin });
+  }
+
+  cancelPendingPin(deviceId) {
+    this.pendingSends.delete(deviceId);
   }
 
   _rememberOutgoing(sessionId, peer, files) {
@@ -219,7 +239,7 @@ export class SendController {
    * @param {object} peer - Target peer.
    * @param {Array<object>} files - Staged file descriptors.
    */
-  async send(peer, files) {
+  async send(peer, files, options = {}) {
     // Nearby peers have no IP address, so they branch off before the address check.
     if (peer && peer.transport === 'nearby') {
       if (!this.nearby) {
@@ -237,13 +257,14 @@ export class SendController {
     if (peer.platform === 'localsend' || peer.platform === 'localsend-https') {
       return this._sendLocalSend(peer, files);
     }
-    return this._sendNative(peer, files);
+    return this._sendNative(peer, files, options);
   }
 
   /**
    * Native LocalShare TLS Transfer
    */
-  async _sendNative(peer, files) {
+  async _sendNative(peer, files, options = {}) {
+    const pairingPin = options.pin || null;
     const sessionId = `tx-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
     const abortController = new AbortController();
     /** @type {{ abortController: AbortController, isCancelled: boolean, cancelUrl?: string, remoteSessionId?: string, sessionToken?: string }} */
@@ -309,14 +330,17 @@ export class SendController {
     const sessionReq = new SessionRequest({
       sessionId,
       sender: this.selfDevice,
-      files: descriptors
+      files: descriptors,
+      pin: pairingPin
     });
 
-    // Both the LocalShare PC gateway and the Android native server speak plain
-    // HTTP (Android serves cleartext on 53318). Only use HTTPS when a peer
-    // explicitly advertises TLS, otherwise the handshake fails with a TLS error.
-    const protocolScheme = peer.useTls === true ? 'https' : 'http';
-    const baseUrl = `${protocolScheme}://${peer.address}:${peer.port}`;
+    // Prefer the pinned TLS endpoint when the peer advertises one; otherwise fall
+    // back to plain HTTP so older peers and the desktop gateway still work.
+    const secure = Boolean(peer.securePort && peer.securePort > 0 && peer.fingerprint);
+    const certPin = secure ? peer.fingerprint : null;
+    const baseUrl = secure
+      ? `https://${peer.address}:${peer.securePort}`
+      : `${peer.useTls === true ? 'https' : 'http'}://${peer.address}:${peer.port}`;
 
     try {
       this.events.emit(EngineEventType.TRANSFER_QUEUED, {
@@ -328,21 +352,23 @@ export class SendController {
         status: 'queued'
       });
 
-      // 1. Handshake POST /v1/session
-      // The token lets a PC that paired with this phone accept the files without a prompt.
-      const handshakeRes = await fetchWithTimeout(`${baseUrl}/v1/session`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
-        body: JSON.stringify(sessionReq.toJSON())
-      }, 45000, abortController.signal);
-
-      if (!handshakeRes.ok) {
-        throw new Error(`Session handshake rejected by peer: HTTP ${handshakeRes.status}`);
-      }
-
-      const sessionResp = await handshakeRes.json();
+      // 1. Handshake POST /v1/session (pinned TLS when the peer advertises it).
+      const sessionResp = await this._postSessionRequest(baseUrl, sessionReq, peer, certPin, abortController);
       if (!sessionResp.accepted) {
-        throw new PairingRejectedError(sessionResp.reason || 'Peer rejected session', peer.deviceId);
+        const reason = sessionResp.reason || 'Peer rejected session';
+        if (reason === 'pin_required' || reason === 'invalid_pin') {
+          this.activeTransfers.delete(sessionId);
+          this.pendingSends.set(peer.deviceId, { peer, files });
+          this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, {
+            mode: 'enter',
+            direction: 'send',
+            deviceId: peer.deviceId,
+            displayName: peer.displayName || peer.name || 'Peer',
+            error: reason === 'invalid_pin' ? 'Incorrect PIN. Try again.' : null
+          });
+          return { status: 'pin_required', reason };
+        }
+        throw new PairingRejectedError(reason, peer.deviceId);
       }
 
       const resumeOffsets = sessionResp.resume || {};
@@ -370,7 +396,8 @@ export class SendController {
             resumeOffsets[desc.fileId] || 0,
             4 * 1024 * 1024,
             useStream,
-            sessionToken
+            sessionToken,
+            certPin || ''
           );
         } else {
           await this._uploadFileChunks(
@@ -380,7 +407,8 @@ export class SendController {
             sourceFile,
             resumeOffsets[desc.fileId] || 0,
             abortController,
-            sessionToken
+            sessionToken,
+            certPin
           );
         }
       }
@@ -408,7 +436,33 @@ export class SendController {
     }
   }
 
-  async _uploadFileChunks(baseUrl, sessionId, desc, sourceFile, startOffset, abortController, sessionToken = '') {
+  /**
+   * POST the session request. When [certPin] is set the request goes through the
+   * native pinned-TLS client (the only client that can validate the self-signed
+   * peer certificate); otherwise it uses fetch with the PC pairing headers.
+   * @returns {Promise<object>}
+   */
+  async _postSessionRequest(baseUrl, sessionReq, peer, certPin, abortController) {
+    if (certPin) {
+      const bodyStr = await NativeBridge.sendSessionRequest(
+        `${baseUrl}/v1/session`,
+        certPin,
+        JSON.stringify(sessionReq.toJSON())
+      );
+      return JSON.parse(bodyStr || '{}');
+    }
+    const handshakeRes = await fetchWithTimeout(`${baseUrl}/v1/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peer) },
+      body: JSON.stringify(sessionReq.toJSON())
+    }, 45000, abortController.signal);
+    if (!handshakeRes.ok) {
+      throw new Error(`Session handshake rejected by peer: HTTP ${handshakeRes.status}`);
+    }
+    return handshakeRes.json();
+  }
+
+  async _uploadFileChunks(baseUrl, sessionId, desc, sourceFile, startOffset, abortController, sessionToken = '', certPin = null) {
     const totalBytes = desc.fileSize;
     let offset = startOffset;
     const chunkSize = kDefaultChunkSize;
@@ -424,6 +478,7 @@ export class SendController {
       const chunkBytes = end - offset;
       const headers = chunkHeaders(sessionId, desc, offset);
       if (sessionToken) headers['x-localshare-session-token'] = sessionToken;
+      if (certPin) headers['x-expected-fingerprint'] = certPin;
 
       const sourceUri = sourceFile.path || sourceFile.uri || sourceFile.id || '';
       if (NativeBridge.isAvailable() && sourceUri) {
@@ -481,17 +536,27 @@ export class SendController {
 
     const commitHeaders = { 'Content-Type': 'application/json' };
     if (sessionToken) commitHeaders['x-localshare-session-token'] = sessionToken;
-    const commitRes = await fetchWithTimeout(`${baseUrl}/v1/file/commit`, {
-      method: 'POST',
-      headers: commitHeaders,
-      body: JSON.stringify(commitReq.toJSON())
-    }, 120000, abortController.signal);
+    let commitData;
+    if (certPin) {
+      const commitStr = await NativeBridge.sendSessionRequest(
+        `${baseUrl}/v1/file/commit`,
+        certPin,
+        JSON.stringify(commitReq.toJSON())
+      );
+      commitData = JSON.parse(commitStr || '{}');
+    } else {
+      const commitRes = await fetchWithTimeout(`${baseUrl}/v1/file/commit`, {
+        method: 'POST',
+        headers: commitHeaders,
+        body: JSON.stringify(commitReq.toJSON())
+      }, 120000, abortController.signal);
 
-    if (!commitRes.ok) {
-      throw new Error(`File commit failed: HTTP ${commitRes.status}`);
+      if (!commitRes.ok) {
+        throw new Error(`File commit failed: HTTP ${commitRes.status}`);
+      }
+      commitData = await commitRes.json();
     }
 
-    const commitData = await commitRes.json();
     if (!commitData.verified) {
       throw new IntegrityCheckFailedError(desc.fileId, desc.sha256, 'remote_mismatch');
     }

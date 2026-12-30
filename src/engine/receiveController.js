@@ -83,19 +83,23 @@ export class ReceiveController {
     if (NativeBridge.isAvailable() && sessionReq.sessionId) {
       if (result.action === 'accept') {
         this._respondToNative(sessionReq.sessionId, true);
+      } else if (result.action === 'challenge' && !isPinlessApproval) {
+        // The PIN is shown by the pairing challenge event; release the sender now
+        // so it can prompt for the PIN instead of holding the socket open.
+        this._respondToNative(sessionReq.sessionId, false, 'pin_required');
+      } else if (result.action === 'reject') {
+        this._respondToNative(sessionReq.sessionId, false, result.reason || 'rejected');
       } else {
         this.pendingApprovals.set(sessionReq.sessionId, sessionReq);
-        if (result.action !== 'challenge' || isPinlessApproval) {
-          if (isPinlessApproval) this.pairing.clearChallenge(sender.deviceId);
-          this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, {
-            mode: 'approve',
-            sessionId: sessionReq.sessionId,
-            deviceId: sender.deviceId,
-            displayName: sender.displayName,
-            files: sessionReq.files || [],
-            totalBytes: (sessionReq.files || []).reduce((acc, f) => acc + (f.fileSize || 0), 0)
-          });
-        }
+        if (isPinlessApproval) this.pairing.clearChallenge(sender.deviceId);
+        this.events.emit(EngineEventType.PIN_CHALLENGE_REQUESTED, {
+          mode: 'approve',
+          sessionId: sessionReq.sessionId,
+          deviceId: sender.deviceId,
+          displayName: sender.displayName,
+          files: sessionReq.files || [],
+          totalBytes: (sessionReq.files || []).reduce((acc, f) => acc + (f.fileSize || 0), 0)
+        });
       }
     }
 
@@ -168,9 +172,9 @@ export class ReceiveController {
     }
   }
 
-  _respondToNative(sessionId, accepted) {
+  _respondToNative(sessionId, accepted, reason = '') {
     try {
-      NativeBridge.respondToSession(sessionId, accepted);
+      NativeBridge.respondToSession(sessionId, accepted, reason);
     } catch (err) {
       logger.warn(`Failed to respond to native session ${sessionId}:`, err.message);
     }

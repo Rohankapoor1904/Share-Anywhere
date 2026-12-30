@@ -1817,3 +1817,27 @@ On Windows Winsock, a listener on `127.0.0.1:P` and a wildcard listener on `0.0.
    - `app-arm64-v8a-release.apk` (18.71 MB, SHA256: `79EA1E9F6C319BC92A198D259F338E1B5B1A55B572BABDAC20AE406838EF4A2C`).
    - `app-universal-release.apk` (38.45 MB, SHA256: `197E0E998F00A77B6BB7802ABD28C1A4B56A327DAB60D85E2AC045D99AF3C28A`).
    - `LocalShare.exe` (168.84 MB) & `LocalShare-Setup-1.2.84.exe` (103.79 MB) rebuilt.
+
+## [TLS Transport + PIN Pairing Ported onto main — Phone↔Phone]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED & JS-TESTED (Kotlin requires on-device `expo run:android`; no JDK/Android SDK in this environment)
+
+### Entry 2026-12-30.5: Pinned-TLS Listener + End-to-End PIN Challenge on main's Architecture
+1. **Goal**: Bring the branch's TLS + certificate pinning and 6-digit PIN pairing onto main's newer codebase (native `sendFileStream`, approval gate, session tokens) without regressing main's features.
+2. **TLS server (additive; plain HTTP kept as fallback)**:
+   - `crypto/EphemeralCertModule.kt`: added `createServerSocket(port)` that builds an `SSLContext` from the existing AndroidKeyStore identity (`localshare_identity_key`) and returns an `SSLServerSocket`, or `null` when the key is unavailable.
+   - `transfer/TransferServerModule.kt`: added a second accept loop on `SECURE_PORT = 53329`, shared `handleClient`, `securePort` advertisement in `/v1/info` (`useTls` true when bound), and `startServer` now resolves `{ port, securePort }`; `stopServer` closes the TLS socket.
+   - `discovery/NsdDiscoveryModule.kt`: advertise and parse `securePort` in the `_localshare._tcp` TXT records so mDNS discovery carries the TLS endpoint.
+   - `src/engine/models.js`: `DeviceInfo.securePort` (default 0) in constructor + `toJSON`.
+   - `src/engine/LocalShareNode.js`: store `securePort` from `startServer`, advertise it via mDNS, parse it from subnet `/v1/info`, coerce TXT string→number in `_handlePeerSighting`, and treat a changed `securePort` as a peer update.
+   - `src/native/NativeBridge.js`: `sendFileStream(..., expectedFingerprint)` and new `sendSessionRequest(url, fingerprint, json)`.
+   - `transfer/TransferClientModule.kt`: `sendFileStream` accepts `expectedFingerprint` and selects `getClient(fingerprint)` so `/v1/stream`, `/v1/chunk`, and `/v1/file/commit` all run over the pinned TLS connection.
+   - `src/engine/sendController.js`: prefers `https://<peer>:<securePort>` when `securePort>0 && fingerprint`; handshake and commit go through the native pinned client; chunk uploads carry `x-expected-fingerprint`.
+3. **PIN challenge (sender retry)**:
+   - `transfer/TransferServerModule.kt`: `respondToSession(sessionId, accepted, reason)` + `approvalReasons`; rejected `/v1/session` now returns the JS-supplied reason (`pin_required`, `invalid_pin`, `too_many_attempts`, …).
+   - `src/engine/receiveController.js`: on `challenge` respond `pin_required` immediately (release the socket instead of holding it); on `reject` respond the pairing reason; `_respondToNative` forwards `reason`.
+   - `src/engine/sendController.js`: `send(peer, files, { pin })`, `pendingSends`, `submitPin`, `cancelPendingPin`; `pin_required`/`invalid_pin` parks the send and emits `PIN_CHALLENGE_REQUESTED` with `{ mode:'enter', direction:'send', error }`.
+   - `src/engine/LocalShareNode.js`: `submitSendPin` / `cancelSendPin`.
+   - `src/engine/providers.js`: route `direction==='send'` to `submitSendPin`; `mode==='display'` keeps the challenge alive so the sender's retry verifies it.
+   - `App.js`: pass `error` to `PinDialog`.
+4. **Verification**: `tsc --noEmit` exit 0; `eslint --max-warnings=0` exit 0; unit **189/189** (incl. new `SendController PIN challenge` test using a real HTTP server); integration **82/82**. Kotlin not compiled here (no JDK/SDK) — requires on-device build.

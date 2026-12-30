@@ -199,6 +199,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
         chunkSize: Int,
         useStream: Boolean,
         sessionToken: String,
+        expectedFingerprint: String,
         promise: Promise
     ) {
         Thread {
@@ -208,7 +209,7 @@ class TransferClientModule(reactContext: ReactApplicationContext) :
             acquireWifiLock()
 
             try {
-                val client = getClient(null)
+                val client = getClient(expectedFingerprint)
                 val total = totalBytes.toLong()
                 val actualChunkSize = if (chunkSize > 0) chunkSize.coerceIn(64 * 1024, 16 * 1024 * 1024) else 4 * 1024 * 1024
                 val digest = MessageDigest.getInstance("SHA-256")

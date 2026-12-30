@@ -145,9 +145,9 @@ export const NativeBridge = {
   },
 
   // Incoming transfer approval (releases the native server's waiting HTTP handler)
-  async respondToSession(sessionId, accepted) {
+  async respondToSession(sessionId, accepted, reason = '') {
     if (TransferServerModule && TransferServerModule.respondToSession) {
-      return TransferServerModule.respondToSession(sessionId, accepted);
+      return TransferServerModule.respondToSession(sessionId, accepted, reason || '');
     }
     return true;
   },
@@ -176,7 +176,7 @@ export const NativeBridge = {
 
   // Native sender: reads the file once, hashes as it goes. useStream sends the whole
   // remainder in one request (/v1/stream); otherwise sequential chunkSize PUTs to /v1/chunk.
-  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false, sessionToken = '') {
+  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false, sessionToken = '', expectedFingerprint = '') {
     if (TransferClientModule && TransferClientModule.sendFileStream) {
       return TransferClientModule.sendFileStream(
         baseUrl,
@@ -188,10 +188,19 @@ export const NativeBridge = {
         startOffset,
         chunkSize,
         Boolean(useStream),
-        sessionToken || ''
+        sessionToken || '',
+        expectedFingerprint || ''
       );
     }
     throw new Error('TransferClientModule.sendFileStream is not available');
+  },
+
+  // Pinned-TLS JSON POST (only the native client can validate a self-signed cert).
+  async sendSessionRequest(url, expectedFingerprint, payloadJson) {
+    if (TransferClientModule && TransferClientModule.sendSessionRequest) {
+      return TransferClientModule.sendSessionRequest(url, expectedFingerprint || null, payloadJson);
+    }
+    throw new Error('TransferClientModule.sendSessionRequest is not available');
   },
 
   cancelSession(sessionId) {

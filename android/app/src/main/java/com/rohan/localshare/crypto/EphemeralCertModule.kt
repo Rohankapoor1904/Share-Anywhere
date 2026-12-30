@@ -7,11 +7,15 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import java.net.ServerSocket
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
+import java.security.SecureRandom
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 
 /**
  * Provides a persistent per-device RSA-2048 identity keypair backed by AndroidKeyStore
@@ -81,6 +85,28 @@ class EphemeralCertModule(reactContext: ReactApplicationContext) : ReactContextB
         cachedCertPem = certPem
 
         return Pair(fingerprint, certPem)
+    }
+
+    /**
+     * TLS server socket backed by the AndroidKeyStore identity. Returns null when the
+     * identity is not present in the keystore (e.g. software fallback), so callers can
+     * fall back to plain HTTP instead of failing to start.
+     */
+    fun createServerSocket(port: Int): ServerSocket? {
+        return try {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (!ks.containsAlias(KEY_ALIAS)) {
+                loadOrCreateKeystorePair()
+            }
+            if (!ks.containsAlias(KEY_ALIAS)) return null
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            kmf.init(ks, null)
+            val sslContext = SSLContext.getInstance("TLS")
+            sslContext.init(kmf.keyManagers, null, SecureRandom())
+            sslContext.serverSocketFactory.createServerSocket(port)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     @ReactMethod

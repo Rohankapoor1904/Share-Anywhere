@@ -109,3 +109,51 @@ describe('SendController remote cancellation', () => {
     }
   });
 });
+
+describe('SendController PIN challenge', () => {
+  test('pin_required parks the send and submitPin retries with the entered PIN', async () => {
+    const sessionBodies = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        if (req.url === '/v1/session') {
+          sessionBodies.push(JSON.parse(body));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (sessionBodies.length === 1) {
+            res.end(JSON.stringify({ accepted: false, reason: 'pin_required' }));
+          } else {
+            res.end(JSON.stringify({ accepted: false, reason: 'rejected_by_user' }));
+          }
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    const port = await listenOnRandomPort(server);
+    try {
+      const events = new EngineEventEmitter();
+      let challenge = null;
+      events.on(EngineEventType.PIN_CHALLENGE_REQUESTED, (payload) => { challenge = payload; });
+      const controller = buildController(events);
+      const peer = { deviceId: 'peer-pin', displayName: 'Peer', address: '127.0.0.1', port };
+      const files = [{ name: 'a.bin', size: 4, path: '/tmp/a.bin' }];
+
+      const first = await controller.send(peer, files);
+      expect(first).toEqual({ status: 'pin_required', reason: 'pin_required' });
+      expect(challenge).toMatchObject({ mode: 'enter', direction: 'send', deviceId: 'peer-pin' });
+      expect(sessionBodies[0].pin).toBeNull();
+
+      await expect(controller.submitPin('peer-pin', '123456')).rejects.toThrow();
+      expect(sessionBodies).toHaveLength(2);
+      expect(sessionBodies[1].pin).toBe('123456');
+      expect(controller.pendingSends.has('peer-pin')).toBe(false);
+    } finally {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      });
+    }
+  });
+});

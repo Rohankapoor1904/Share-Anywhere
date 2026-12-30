@@ -68,6 +68,9 @@ class TransferServerModule(
 ) : ReactContextBaseJavaModule(reactContext) {
 
     private var serverSocket: ServerSocket? = null
+    private var secureServerSocket: ServerSocket? = null
+    private var secureAcceptThread: Thread? = null
+    @Volatile private var securePort: Int = 0
     @Volatile private var isRunning = false
     private var acceptThread: Thread? = null
     private var sessionPruneExecutor: ScheduledExecutorService? = null
@@ -78,6 +81,8 @@ class TransferServerModule(
     private val sessionTimestamps = ConcurrentHashMap<String, Long>()
     private val pendingApprovals = ConcurrentHashMap<String, CountDownLatch>()
     private val approvalResults = ConcurrentHashMap<String, Boolean>()
+    /** Reason returned to the sender when the session is rejected (e.g. pin_required). */
+    private val approvalReasons = ConcurrentHashMap<String, String>()
     private val pairedTokenHashes: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val secureRandom = SecureRandom()
     private val countsCacheLock = Any()
@@ -354,12 +359,56 @@ class TransferServerModule(
                 isDaemon = true
                 start()
             }
+            // Best-effort TLS listener on the secure port; plain HTTP stays available.
+            var boundSecurePort = 0
+            try {
+                val tlsSocket = certModule.createServerSocket(SECURE_PORT)
+                if (tlsSocket != null) {
+                    secureServerSocket = tlsSocket
+                    boundSecurePort = tlsSocket.localPort
+                    secureAcceptThread = Thread({
+                        try {
+                            while (isRunning) {
+                                try {
+                                    val clientSocket = secureServerSocket?.accept() ?: break
+                                    activeSockets.add(clientSocket)
+                                    threadPool.execute {
+                                        try {
+                                            handleClient(clientSocket)
+                                        } finally {
+                                            activeSockets.remove(clientSocket)
+                                        }
+                                    }
+                                } catch (_: Exception) {
+                                    if (!isRunning || secureServerSocket?.isClosed != false) break
+                                }
+                            }
+                        } finally {
+                            if (secureServerSocket === tlsSocket) {
+                                securePort = 0
+                            }
+                        }
+                    }, "LocalShare-TlsAccept").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            } catch (_: Exception) {
+                // TLS is optional; plain HTTP continues to work.
+            }
+            securePort = boundSecurePort
+
             sessionPruneExecutor?.shutdownNow()
             sessionPruneExecutor = Executors.newSingleThreadScheduledExecutor().also { exec ->
                 exec.scheduleAtFixedRate({ pruneExpiredSessions() }, 60, 60, TimeUnit.SECONDS)
             }
 
-            promise?.resolve(boundPort)
+            if (promise != null) {
+                val result = Arguments.createMap()
+                result.putInt("port", boundPort)
+                result.putInt("securePort", boundSecurePort)
+                promise.resolve(result)
+            }
         } catch (e: Exception) {
             isRunning = false
             promise?.reject("ERR_SERVER_START_FAILED", e.localizedMessage ?: e.toString(), e)
@@ -374,6 +423,10 @@ class TransferServerModule(
         try {
             serverSocket?.close()
             serverSocket = null
+            secureServerSocket?.close()
+            secureServerSocket = null
+            secureAcceptThread = null
+            securePort = 0
             for (sock in activeSockets.toList()) {
                 try {
                     sock.close()
@@ -392,8 +445,11 @@ class TransferServerModule(
      * Releases the waiting HTTP handler thread.
      */
     @ReactMethod
-    fun respondToSession(sessionId: String, accepted: Boolean, promise: Promise? = null) {
+    fun respondToSession(sessionId: String, accepted: Boolean, reason: String, promise: Promise? = null) {
         approvalResults[sessionId] = accepted
+        if (!accepted && reason.isNotEmpty()) {
+            approvalReasons[sessionId] = reason
+        }
         pendingApprovals[sessionId]?.countDown()
         promise?.resolve(true)
     }
@@ -1405,8 +1461,9 @@ class TransferServerModule(
                             put("displayName", selfDisplayName)
                             put("fingerprint", certModule.getFingerprint())
                             put("port", s.localPort)
+                            put("securePort", securePort)
                             put("platform", selfPlatform)
-                            put("useTls", false)
+                            put("useTls", securePort > 0)
                         }
                         sendJsonResponse(output, 200, json)
                     }
@@ -1513,10 +1570,11 @@ class TransferServerModule(
                             activeSessions.remove(sessionId)
                             sessionTimestamps.remove(sessionId)
                             sessionMetricsMap.remove(sessionId)
+                            val rejectReason = approvalReasons.remove(sessionId) ?: "rejected_by_user"
                             val rejectResp = JSONObject().apply {
                                 put("sessionId", sessionId)
                                 put("accepted", false)
-                                put("reason", "rejected_by_user")
+                                put("reason", rejectReason)
                             }
                             sendJsonResponse(output, 200, rejectResp)
                         } else {
@@ -1530,6 +1588,7 @@ class TransferServerModule(
                             }
 
                             acceptedSessions.add(sessionId)
+                            approvalReasons.remove(sessionId)
                             val sessionToken = issueSessionToken(sessionId)
                             val resp = JSONObject().apply {
                                 put("sessionId", sessionId)
@@ -2273,5 +2332,6 @@ class TransferServerModule(
     companion object {
         const val REQUEST_CHANNEL_ID = "localshare_incoming_requests"
         const val REQUEST_NOTIFICATION_ID = 53400
+        const val SECURE_PORT = 53329
     }
 }

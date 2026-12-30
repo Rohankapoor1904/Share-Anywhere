@@ -355,8 +355,14 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
   const respondPinChallenge = useCallback((pin) => {
     if (nodeInstance && activeChallenge) {
-      if (activeChallenge.mode === 'approve') {
+      if (activeChallenge.direction === 'send') {
+        Promise.resolve(nodeInstance.submitSendPin(activeChallenge.deviceId, pin)).catch((err) => {
+          logger.warn('Submitting send PIN failed:', err.message);
+        });
+      } else if (activeChallenge.mode === 'approve') {
         nodeInstance.respondIncomingSession(activeChallenge.sessionId, true);
+      } else if (activeChallenge.mode === 'display') {
+        // Keep the challenge alive: the sender verifies the PIN on its retry.
       } else {
         nodeInstance.respondPinChallenge(activeChallenge.deviceId, pin);
       }
@@ -366,7 +372,9 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
   const dismissPinChallenge = useCallback(() => {
     if (nodeInstance && activeChallenge) {
-      if (activeChallenge.mode === 'approve') {
+      if (activeChallenge.direction === 'send') {
+        nodeInstance.cancelSendPin(activeChallenge.deviceId);
+      } else if (activeChallenge.mode === 'approve') {
         nodeInstance.respondIncomingSession(activeChallenge.sessionId, false);
       } else {
         nodeInstance.rejectPinChallenge(activeChallenge.deviceId, 'user_declined');

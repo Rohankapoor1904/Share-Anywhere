@@ -71,6 +71,9 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 if (txtRecords.hasKey("platform")) {
                     setAttribute("platform", txtRecords.getString("platform"))
                 }
+                if (txtRecords.hasKey("securePort")) {
+                    setAttribute("securePort", txtRecords.getString("securePort"))
+                }
                 setAttribute("port", port.toString())
             }
 
@@ -283,6 +286,7 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                                 ?: resolvedInfo.serviceName
                             val fingerprint = attrs["fingerprint"]?.let { String(it, Charsets.UTF_8) } ?: ""
                             val platform = attrs["platform"]?.let { String(it, Charsets.UTF_8) } ?: "android"
+                            val securePort = attrs["securePort"]?.let { String(it, Charsets.UTF_8).toIntOrNull() } ?: 0
 
                             serviceNameToDeviceId[resolvedInfo.serviceName] = deviceId
 
@@ -291,6 +295,7 @@ class NsdDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                                 putString("displayName", displayName)
                                 putString("address", hostAddress)
                                 putInt("port", port)
+                                putInt("securePort", securePort)
                                 putString("fingerprint", fingerprint)
                                 putString("platform", platform)
                             }

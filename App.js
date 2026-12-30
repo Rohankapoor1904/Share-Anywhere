@@ -19,6 +19,7 @@ function GlobalPinChallengeModal() {
     <PinDialog
       visible={!!activeChallenge}
       challenge={activeChallenge}
+      error={activeChallenge && activeChallenge.error ? activeChallenge.error : null}
       onConfirm={respondPinChallenge}
       onReject={dismissPinChallenge}
     />
