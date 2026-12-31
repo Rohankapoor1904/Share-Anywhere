@@ -104,3 +104,25 @@ export class ProtocolError extends LocalShareError {
   }
 }
 
+export class DirectWifiUpgradeFailedError extends LocalShareError {
+  /**
+   * @param {string} reason
+   * @param {object} [options]
+   * @param {boolean} [options.canRetryWifi=true]
+   * @param {boolean} [options.canForceBluetooth=true]
+   */
+  constructor(reason, options = {}) {
+    const canRetryWifi = options.canRetryWifi !== false;
+    const canForceBluetooth = options.canForceBluetooth !== false;
+    super(
+      `Fast Wi-Fi upgrade failed: ${reason}`,
+      'ERR_DIRECT_WIFI_UPGRADE_FAILED',
+      { reason, canRetryWifi, canForceBluetooth }
+    );
+    this.name = 'DirectWifiUpgradeFailedError';
+    this.reason = reason;
+    this.canRetryWifi = canRetryWifi;
+    this.canForceBluetooth = canForceBluetooth;
+  }
+}
+

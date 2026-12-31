@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { InteractionManager } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { EngineEventType } from './EngineEvents';
 import { NativeBridge } from '../native/NativeBridge';
@@ -99,6 +100,39 @@ export function LocalShareProvider({ children, nodeInstance }) {
   const [liveClipboardEnabled, setLiveClipboardEnabled] = useState(true);
   const [nearbyState, setNearbyState] = useState({ supported: false, enabled: true, reason: '' });
   const [offlinePcState, setOfflinePcState] = useState({ phase: 'idle' });
+  const [telemetryHudEnabled, setTelemetryHudEnabled] = useState(false);
+  const [dynamicIslandMode, setDynamicIslandModeState] = useState('auto');
+  const [liveUpdateDiagnostics, setLiveUpdateDiagnostics] = useState({
+    sdkInt: 0,
+    canPostNotifications: false,
+    canPostPromotedNotifications: false,
+    hasPromotableCharacteristics: false,
+    isActuallyPromoted: false,
+    canDrawOverlays: false,
+    activeMode: 'NOTIFICATION_ONLY',
+    dynamicIslandMode: 'auto',
+    lastError: null
+  });
+  const telemetryHudEnabledRef = useRef(false);
+  useEffect(() => {
+    telemetryHudEnabledRef.current = telemetryHudEnabled;
+  }, [telemetryHudEnabled]);
+  const [transferTelemetry, setTransferTelemetry] = useState({
+    discoveryMethod: 'none',
+    transportLabel: 'LAN',
+    band: 'Unknown',
+    frequencyMhz: -1,
+    linkSpeedMbps: -1,
+    boundInterface: '',
+    realtimeBps: 0,
+    avgBps: 0,
+    retryCount: 0,
+    disconnectReason: '',
+    resumeOffset: 0,
+    streamCount: 1,
+    notificationStatus: 'Idle',
+    updatedAt: 0
+  });
   const [settings, setSettings] = useState({
     autoAcceptTrusted: true,
     autoAcceptAll: false,
@@ -123,37 +157,53 @@ export function LocalShareProvider({ children, nodeInstance }) {
     if (typeof nodeInstance.getOfflinePcState === 'function') {
       setOfflinePcState(nodeInstance.getOfflinePcState());
     }
+    if (typeof nodeInstance.getTransferTelemetry === 'function') {
+      setTransferTelemetry(nodeInstance.getTransferTelemetry());
+    }
+    AsyncStorage.getItem('@localshare:telemetry_hud_enabled').then((val) => {
+      if (val !== null) setTelemetryHudEnabled(val === 'true');
+    }).catch((err) => logger.warn('Failed reading telemetry HUD preference:', err));
+    if (NativeBridge.isAvailable()) {
+      NativeBridge.getDynamicIslandMode().then((mode) => {
+        if (mode) setDynamicIslandModeState(mode);
+      }).catch((err) => logger.debug('Dynamic island mode read warning:', err.message));
+      NativeBridge.getLiveUpdateDiagnostics().then((diag) => {
+        if (diag) setLiveUpdateDiagnostics(diag);
+      }).catch((err) => logger.debug('Live update diagnostics read warning:', err.message));
+    }
 
-    // Hydrate persisted transfer history from AsyncStorage
-    AsyncStorage.getItem('@localshare:transfer_history').then((raw) => {
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setTransfers((prev) => {
-              const existingIds = new Set(prev.map((t) => t.sessionId));
-              const additions = parsed.filter((t) => !existingIds.has(t.sessionId));
-              return [...prev, ...additions];
+    // Hydrate persisted transfer history & received files after first frame / interactions
+    // so launch renders instantly without fighting discovery startup on the JS thread.
+    const hydrationHandle = InteractionManager.runAfterInteractions(() => {
+      AsyncStorage.getItem('@localshare:transfer_history').then((raw) => {
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setTransfers((prev) => {
+                const existingIds = new Set(prev.map((t) => t.sessionId));
+                const additions = parsed.filter((t) => !existingIds.has(t.sessionId));
+                return additions.length > 0 ? [...prev, ...additions] : prev;
+              });
+            }
+          } catch (err) {
+            logger.warn('Ignoring unreadable transfer history:', err);
+          }
+        }
+      }).catch((err) => logger.warn('Failed to load transfer history:', err));
+
+      if (NativeBridge.isAvailable()) {
+        NativeBridge.listReceivedFiles().then((files) => {
+          if (Array.isArray(files) && files.length > 0) {
+            setReceivedFiles((prev) => {
+              const seen = new Set(prev.map((f) => f.name || f.path));
+              const additions = files.filter((f) => !seen.has(f.name || f.path));
+              return additions.length > 0 ? [...prev, ...additions] : prev;
             });
           }
-        } catch (err) {
-          logger.warn('Ignoring unreadable transfer history:', err);
-        }
+        }).catch((err) => logger.warn('Failed to list received files:', err));
       }
-    }).catch((err) => logger.warn('Failed to load transfer history:', err));
-
-    // Hydrate received files from storage
-    if (NativeBridge.isAvailable()) {
-      NativeBridge.listReceivedFiles().then((files) => {
-        if (Array.isArray(files) && files.length > 0) {
-          setReceivedFiles((prev) => {
-            const seen = new Set(prev.map((f) => f.name || f.path));
-            const additions = files.filter((f) => !seen.has(f.name || f.path));
-            return [...prev, ...additions];
-          });
-        }
-      }).catch((err) => logger.warn('Failed to list received files:', err));
-    }
+    });
 
     const unsubSelf = nodeInstance.events.on('SELF_DEVICE_UPDATED', (device) => {
       setSelfDevice(device && typeof device.toJSON === 'function' ? device.toJSON() : { ...device });
@@ -190,6 +240,7 @@ export function LocalShareProvider({ children, nodeInstance }) {
     });
 
     const lastProgressAt = new Map();
+    const lastTelemetryAt = { value: 0 };
     const boundTransfers = (list) => {
       if (list.length <= 120) return list;
       const active = [];
@@ -206,8 +257,14 @@ export function LocalShareProvider({ children, nodeInstance }) {
 
     const unsubQueued = nodeInstance.events.on(EngineEventType.TRANSFER_QUEUED, (transfer) => {
       setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'queued')));
+      if (NativeBridge.isAvailable()) {
+        NativeBridge.getLiveUpdateDiagnostics()
+          .then((diag) => { if (diag) setLiveUpdateDiagnostics(diag); })
+          .catch((err) => logger.debug('Live update diagnostics refresh warning:', err.message));
+      }
     });
 
+    const lastLiveDiagAt = { value: 0 };
     const unsubProgress = nodeInstance.events.on(EngineEventType.TRANSFER_PROGRESS, (transfer) => {
       const key = transfer?.sessionId || transfer?.fileName || 'default';
       const now = Date.now();
@@ -215,6 +272,12 @@ export function LocalShareProvider({ children, nodeInstance }) {
       if (!done && now - (lastProgressAt.get(key) || 0) < 150) return;
       lastProgressAt.set(key, now);
       setTransfers((prev) => boundTransfers(upsertTransfer(prev, transfer, 'in_progress')));
+      if (NativeBridge.isAvailable() && telemetryHudEnabledRef.current && (done || now - lastLiveDiagAt.value > 1500)) {
+        lastLiveDiagAt.value = now;
+        NativeBridge.getLiveUpdateDiagnostics()
+          .then((diag) => { if (diag) setLiveUpdateDiagnostics(diag); })
+          .catch((err) => logger.debug('Live update diagnostics refresh warning:', err.message));
+      }
     });
 
     const unsubCompleted = nodeInstance.events.on(EngineEventType.TRANSFER_COMPLETED, (transfer) => {
@@ -284,11 +347,33 @@ export function LocalShareProvider({ children, nodeInstance }) {
       }
     });
 
+    const unsubNearbyTransport = nodeInstance.events.on('NEARBY_TRANSPORT_STATUS', ({ message }) => {
+      if (message) setToastMessage(message);
+    });
+
+    const unsubDirectWifiFailed = nodeInstance.events.on('DIRECT_WIFI_UPGRADE_FAILED', (info) => {
+      const reason = info && info.reason ? String(info.reason).slice(0, 80) : 'Wi-Fi unavailable';
+      setToastMessage(`Fast Wi-Fi failed (${reason}). Retry or allow Bluetooth for large files.`);
+    });
+
     const unsubOfflinePc = nodeInstance.events.on('OFFLINE_PC_STATE', (state) => {
       setOfflinePcState({ ...state });
     });
 
+    const unsubTransferTelemetry = nodeInstance.events.on('TRANSFER_TELEMETRY_UPDATED', (data) => {
+      if (!data) return;
+      // Avoid re-rendering the entire React tree on every chunk when the HUD is hidden.
+      if (!telemetryHudEnabledRef.current) return;
+      const now = Date.now();
+      if (now - lastTelemetryAt.value < 500) return;
+      lastTelemetryAt.value = now;
+      setTransferTelemetry({ ...data });
+    });
+
     return () => {
+      if (hydrationHandle && typeof hydrationHandle.cancel === 'function') {
+        hydrationHandle.cancel();
+      }
       unsubSelf();
       unsubEngineState();
       unsubPairingSettings();
@@ -308,7 +393,10 @@ export function LocalShareProvider({ children, nodeInstance }) {
       unsubClipSynced();
       unsubNearbyState();
       unsubNearbyAuth();
+      unsubNearbyTransport();
+      unsubDirectWifiFailed();
       unsubOfflinePc();
+      unsubTransferTelemetry();
     };
   }, [nodeInstance]);
 
@@ -483,6 +571,61 @@ export function LocalShareProvider({ children, nodeInstance }) {
     setToastMessage(msg);
   }, []);
 
+  const toggleTelemetryHud = useCallback((nextVal) => {
+    setTelemetryHudEnabled((prev) => {
+      const resolved = typeof nextVal === 'boolean' ? nextVal : !prev;
+      AsyncStorage.setItem('@localshare:telemetry_hud_enabled', String(resolved))
+        .catch((err) => logger.warn('Failed saving telemetry HUD preference:', err));
+      if (resolved && nodeInstance && typeof nodeInstance.refreshNetworkDiagnostics === 'function') {
+        nodeInstance.refreshNetworkDiagnostics().catch((err) => logger.debug('Diagnostics refresh warning:', err.message));
+      }
+      return resolved;
+    });
+  }, [nodeInstance]);
+
+  const refreshNetworkDiagnostics = useCallback(async () => {
+    if (NativeBridge.isAvailable()) {
+      try {
+        const liveDiag = await NativeBridge.getLiveUpdateDiagnostics();
+        if (liveDiag) setLiveUpdateDiagnostics(liveDiag);
+      } catch (err) {
+        logger.debug('Live update diagnostics refresh warning:', err.message);
+      }
+    }
+    if (nodeInstance && typeof nodeInstance.refreshNetworkDiagnostics === 'function') {
+      const data = await nodeInstance.refreshNetworkDiagnostics();
+      if (data) setTransferTelemetry({ ...data });
+      return data;
+    }
+    return null;
+  }, [nodeInstance]);
+
+  const setDynamicIslandMode = useCallback(async (mode) => {
+    setDynamicIslandModeState(mode);
+    if (NativeBridge.isAvailable()) {
+      try {
+        const saved = await NativeBridge.setDynamicIslandMode(mode);
+        if (saved) setDynamicIslandModeState(saved);
+        const diag = await NativeBridge.getLiveUpdateDiagnostics();
+        if (diag) setLiveUpdateDiagnostics(diag);
+      } catch (err) {
+        logger.warn('Failed setting dynamic island mode:', err.message);
+      }
+    }
+  }, []);
+
+  const openLiveUpdatesSettings = useCallback(async () => {
+    if (NativeBridge.isAvailable()) {
+      await NativeBridge.openLiveUpdatesSettings();
+    }
+  }, []);
+
+  const requestOverlayPermission = useCallback(async () => {
+    if (NativeBridge.isAvailable()) {
+      await NativeBridge.requestOverlayPermission();
+    }
+  }, []);
+
   const value = useMemo(() => ({
     selfDevice,
     peers,
@@ -521,7 +664,16 @@ export function LocalShareProvider({ children, nodeInstance }) {
     startOfflinePcManual,
     respondOfflinePc,
     stopOfflinePc,
-    showToast
+    showToast,
+    telemetryHudEnabled,
+    transferTelemetry,
+    toggleTelemetryHud,
+    refreshNetworkDiagnostics,
+    dynamicIslandMode,
+    liveUpdateDiagnostics,
+    setDynamicIslandMode,
+    openLiveUpdatesSettings,
+    requestOverlayPermission
   }), [
     selfDevice, peers, transfers, receivedFiles, isDiscovering, activeChallenge,
     settings, connectedPeer, connectedPeerTelemetry, clipboardHistory, autoReconnect,
@@ -530,7 +682,9 @@ export function LocalShareProvider({ children, nodeInstance }) {
     respondPinChallenge, dismissPinChallenge, updateSettings, setDisplayName,
     addManualPeer, connectToPeer, disconnectLive, toggleLiveClipboard, pushClipboard,
     toggleAutoReconnect, setNearbyEnabled, startOfflinePc, startOfflinePcManual,
-    respondOfflinePc, stopOfflinePc, showToast
+    respondOfflinePc, stopOfflinePc, showToast, telemetryHudEnabled, transferTelemetry,
+    toggleTelemetryHud, refreshNetworkDiagnostics, dynamicIslandMode, liveUpdateDiagnostics,
+    setDynamicIslandMode, openLiveUpdatesSettings, requestOverlayPermission
   ]);
 
   return (
@@ -582,7 +736,41 @@ export function useLocalShare() {
       startOfflinePcManual: async () => {},
       respondOfflinePc: async () => {},
       stopOfflinePc: async () => {},
-      showToast: () => {}
+      showToast: () => {},
+      telemetryHudEnabled: false,
+      transferTelemetry: {
+        discoveryMethod: 'none',
+        transportLabel: 'LAN',
+        band: 'Unknown',
+        frequencyMhz: -1,
+        linkSpeedMbps: -1,
+        boundInterface: '',
+        realtimeBps: 0,
+        avgBps: 0,
+        retryCount: 0,
+        disconnectReason: '',
+        resumeOffset: 0,
+        streamCount: 1,
+        notificationStatus: 'Idle',
+        updatedAt: 0
+      },
+      toggleTelemetryHud: () => {},
+      refreshNetworkDiagnostics: async () => null,
+      dynamicIslandMode: 'auto',
+      liveUpdateDiagnostics: {
+        sdkInt: 0,
+        canPostNotifications: false,
+        canPostPromotedNotifications: false,
+        hasPromotableCharacteristics: false,
+        isActuallyPromoted: false,
+        canDrawOverlays: false,
+        activeMode: 'NOTIFICATION_ONLY',
+        dynamicIslandMode: 'auto',
+        lastError: null
+      },
+      setDynamicIslandMode: async () => {},
+      openLiveUpdatesSettings: async () => {},
+      requestOverlayPermission: async () => {}
     };
   }
   return context;

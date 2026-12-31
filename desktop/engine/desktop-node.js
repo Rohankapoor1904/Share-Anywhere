@@ -580,8 +580,27 @@ class DesktopEngine {
           this.broadcastEvent('live_connected', { peer: this.connectedPeer });
           if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
         },
-        onLiveDisconnected: () => {
+        onLivePingRestore: (peerInfo) => {
+          if (this.userDisconnected || this.connectedPeer) return;
+          const match = this.lastConnectedPeer && peerInfo && peerInfo.deviceId === this.lastConnectedPeer.deviceId
+            ? this.lastConnectedPeer
+            : null;
+          const candidate = match
+            ? { ...match, address: peerInfo.address || match.address }
+            : peerInfo;
+          if (!candidate || !candidate.deviceId) return;
+          const merged = this.upsertPeerRecord(candidate) || candidate;
+          this.connectedPeer = merged;
+          if (this.transferGateway) this.transferGateway.connectedPeer = merged;
+          this.missedPings = 0;
+          this.broadcastEvent('live_connected', { peer: this.connectedPeer });
+          if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
+        },
+        onLiveDisconnected: (meta) => {
           const wasHotspot = this.offlineSession.isHotspotPeer(this.connectedPeer);
+          if (meta && meta.reason === 'peer') {
+            this.userDisconnected = true;
+          }
           this.connectedPeer = null;
           if (this.transferGateway) this.transferGateway.connectedPeer = null;
           this.broadcastEvent('live_disconnected', {});
@@ -699,7 +718,8 @@ class DesktopEngine {
             );
             if (hasActiveTransfer) return;
             this.missedPings += 1;
-            if (this.missedPings >= 3 && this.connectedPeer === peer) {
+            // Allow ~2 min grace (12 x 10s) so switching apps or brief Doze on mobile never drops the live link.
+            if (this.missedPings >= 12 && this.connectedPeer === peer) {
               this.missedPings = 0;
               const wasHotspot = this.offlineSession.isHotspotPeer(peer);
               this.connectedPeer = null;
@@ -2024,15 +2044,17 @@ class DesktopEngine {
           return;
         }
         const peer = body.peer;
-        const connectRes = await this.remotePostJson(peer.address, peer.port, '/v1/live/connect', {
+        this.localIp = getPrimaryLocalIp();
+        if (this.selfDevice) this.selfDevice.address = this.localIp;
+        const connectRes = await this.remotePostJson(peer.address, peer.port || 53318, '/v1/live/connect', {
           deviceId: this.selfDevice.deviceId,
           displayName: this.selfDevice.displayName,
-          address: this.localIp,
+          address: peer.viaHotspot ? '' : this.localIp,
           port: this.selfDevice.port,
           platform: 'desktop',
           accessToken: this.peerAccessToken(peer),
           clipboardSync: true
-        }, this.getPeerAuthHeaders(peer));
+        }, this.getPeerAuthHeaders(peer), 40000);
         if (connectRes.statusCode === 401 || connectRes.statusCode === 403) {
           this.rememberPeerAccessToken(peer, '');
         }
@@ -2042,9 +2064,10 @@ class DesktopEngine {
           }
           this.missedPings = 0;
           this.userDisconnected = false;
-          this.connectedPeer = peer;
+          const merged = this.upsertPeerRecord(peer) || peer;
+          this.connectedPeer = merged;
           if (this.transferGateway) {
-            this.transferGateway.connectedPeer = peer;
+            this.transferGateway.connectedPeer = merged;
           }
           if (connectRes.body && connectRes.body.currentClipboard) {
             const incoming = connectRes.body.currentClipboard;
@@ -2052,14 +2075,15 @@ class DesktopEngine {
             this.setClipboardText(incoming);
             this.addClipboardHistory(incoming, this.lastClipboardHash, 'remote');
           }
-          this.saveLastConnectedPeer(peer);
+          this.saveLastConnectedPeer(merged);
           this.broadcastEvent('live_connected', { peer: this.connectedPeer });
           if (this.onLiveStateChanged) this.onLiveStateChanged(this.connectedPeer);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ connected: true, peer: this.connectedPeer }));
         } else {
+          const msg = (connectRes.body && connectRes.body.error) || 'Failed to connect to peer';
           res.writeHead(connectRes.statusCode || 502, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Failed to connect to peer' }));
+          res.end(JSON.stringify({ error: msg }));
         }
         return;
       }

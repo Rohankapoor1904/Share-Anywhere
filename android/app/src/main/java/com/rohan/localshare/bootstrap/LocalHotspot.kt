@@ -1,6 +1,8 @@
 package com.rohan.localshare.bootstrap
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.SoftApConfiguration
@@ -10,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.RequiresApi
+import com.rohan.localshare.service.TransferForegroundService
+import com.rohan.localshare.transfer.LocalNetworkBinder
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -20,7 +24,13 @@ import java.net.NetworkInterface
  */
 class LocalHotspot(context: Context) {
 
-    data class Credentials(val ssid: String, val password: String, val security: String, val ip: String)
+    data class Credentials(
+        val ssid: String,
+        val password: String,
+        val security: String,
+        val ip: String,
+        val band: String = "Unknown"
+    )
 
     private val appContext = context.applicationContext
     private val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -29,32 +39,18 @@ class LocalHotspot(context: Context) {
     @Volatile private var reservation: AutoCloseable? = null
     @Volatile private var current: Credentials? = null
     @Volatile private var starting = false
-    private val wifiLock: WifiManager.WifiLock? by lazy {
-        try {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifi.createWifiLock(mode, "LocalShare:HotspotLock").apply {
-                setReferenceCounted(false)
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
+    @Volatile private var holdsLocks = false
 
     private fun acquireWifiLock() {
-        try {
-            wifiLock?.let { if (!it.isHeld) it.acquire() }
-        } catch (_: Exception) {}
+        if (holdsLocks) return
+        holdsLocks = true
+        TransferForegroundService.acquireTransferLocks(appContext)
     }
 
     private fun releaseWifiLock() {
-        try {
-            wifiLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {}
+        if (!holdsLocks) return
+        holdsLocks = false
+        TransferForegroundService.releaseTransferLocks()
     }
 
     @Volatile private var ipPollThread: Thread? = null
@@ -95,6 +91,7 @@ class LocalHotspot(context: Context) {
         ipPollThread?.interrupt()
         ipPollThread = null
         releaseWifiLock()
+        LocalNetworkBinder.setTransportMetadata("LAN", "")
         if (res != null) {
             try {
                 res.close()
@@ -105,11 +102,45 @@ class LocalHotspot(context: Context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
+    private fun readBand(res: WifiManager.LocalOnlyHotspotReservation): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "Unknown"
+        return try {
+            val cfg = res.softApConfiguration
+            val method = cfg.javaClass.getMethod("getBand")
+            when (method.invoke(cfg) as? Int) {
+                2 -> "5GHz"   // SoftApConfiguration.BAND_5GHZ
+                1 -> "2.4GHz" // SoftApConfiguration.BAND_2GHZ
+                4 -> "6GHz"   // SoftApConfiguration.BAND_6GHZ
+                else -> "Auto"
+            }
+        } catch (_: Exception) {
+            "Unknown"
+        }
+    }
+
+    private fun hasHotspotPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            appContext.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            appContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun startApi26(
         onReady: (Credentials) -> Unit,
         onError: (String, String) -> Unit,
         onStopped: (String) -> Unit
     ) {
+        if (!hasHotspotPermission()) {
+            onError(
+                "ERR_HOTSPOT_PERMISSION",
+                "LocalShare needs the Nearby devices (Android 13+) or Location permission to start a hotspot"
+            )
+            return
+        }
         starting = true
         val callback = object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
@@ -130,12 +161,16 @@ class LocalHotspot(context: Context) {
                         if (reservation !== res) return@post
                         starting = false
                         if (ip == null) {
+                            logAllUpIpv4Interfaces()
                             stop()
                             onError("ERR_HOTSPOT_NO_IP", "The hotspot started but its address could not be found")
                         } else {
-                            val creds = Credentials(config.first, config.second, config.third, ip)
+                            val band = readBand(res)
+                            val creds = Credentials(config.first, config.second, config.third, ip, band)
                             current = creds
                             acquireWifiLock()
+                            LocalNetworkBinder.setTransportMetadata("Local Hotspot", band)
+                            Log.i(TAG, "LocalOnlyHotspot ready: ip=$ip band=$band")
                             onReady(creds)
                         }
                     }
@@ -256,6 +291,23 @@ class LocalHotspot(context: Context) {
         return result
     }
 
+    private fun logAllUpIpv4Interfaces() {
+        val summary = mutableListOf<String>()
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()?.toList() ?: emptyList()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (addr in ni.inetAddresses) {
+                    if (addr is Inet4Address) {
+                        summary.add("${ni.name}=${addr.hostAddress}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed enumerating interfaces for diagnostics: ${e.message}")
+        }
+        Log.w(TAG, "Hotspot IP not found after ${IP_WAIT_MS}ms. Up IPv4 interfaces: ${summary.joinToString(", ").ifEmpty { "(none)" }}")
+    }
+
     private fun findHotspotIp(exclude: Set<String>): String? {
         var best: String? = null
         var bestScore = 0
@@ -268,7 +320,7 @@ class LocalHotspot(context: Context) {
         for (ni in interfaces) {
             val name = ni.name.lowercase()
             if (!ni.isUp || ni.isLoopback || EXCLUDED_INTERFACE.containsMatchIn(name)) continue
-            val score = when {
+            val baseScore = when {
                 HOTSPOT_INTERFACE.containsMatchIn(name) -> 3
                 name.startsWith("wlan") -> 2
                 else -> 1
@@ -277,6 +329,8 @@ class LocalHotspot(context: Context) {
                 if (address !is Inet4Address || !address.isSiteLocalAddress) continue
                 val ip = address.hostAddress ?: continue
                 if (ip in exclude) continue
+                // Standard Android SoftAP gateway convention (e.g. 192.168.43.1, 192.168.x.1).
+                val score = baseScore + if (ip.endsWith(".1")) 2 else 0
                 if (score > bestScore) {
                     best = ip
                     bestScore = score
@@ -296,8 +350,8 @@ class LocalHotspot(context: Context) {
 
     companion object {
         private const val TAG = "LocalShareHotspot"
-        private const val IP_WAIT_MS = 8000L
-        private val HOTSPOT_INTERFACE = Regex("^(ap|swlan|softap)\\d*")
+        private const val IP_WAIT_MS = 10000L
+        private val HOTSPOT_INTERFACE = Regex("^(ap|swlan|softap|sap|wlan_ap|ap_br)")
         private val EXCLUDED_INTERFACE = Regex("^(rmnet|ccmni|dummy|tun|p2p|rndis|lo|v4-|clat|ip6tnl|sit|bt-pan|usb)")
     }
 }

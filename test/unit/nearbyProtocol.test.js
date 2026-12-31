@@ -102,6 +102,47 @@ describe('Nearby control protocol codec', () => {
       expect(utf8ByteLength(text)).toBe(Buffer.byteLength(text, 'utf8'));
     }
   });
+
+  test('encodes and decodes directWifiReq and directWifiReady messages', () => {
+    const reqJson = encodeControl({
+      t: NearbyMessageType.DIRECT_WIFI_REQ,
+      sessionId: 'nb-tx-100'
+    });
+    expect(decodeControl(reqJson)).toEqual({
+      t: NearbyMessageType.DIRECT_WIFI_REQ,
+      sessionId: 'nb-tx-100'
+    });
+
+    const readyJson = encodeControl({
+      t: NearbyMessageType.DIRECT_WIFI_READY,
+      sessionId: 'nb-tx-100',
+      ok: true,
+      networkName: 'DIRECT-LS-AB12',
+      passphrase: 'PASSWORD1234',
+      groupOwnerIp: '192.168.49.1',
+      port: 53318,
+      securePort: 53329,
+      fingerprint: 'SHA256:AA:BB',
+      band: '5GHz',
+      transportLabel: 'Wi-Fi Hotspot',
+      upgradeToken: 'tok-abc123'
+    });
+    expect(decodeControl(readyJson)).toEqual({
+      t: NearbyMessageType.DIRECT_WIFI_READY,
+      sessionId: 'nb-tx-100',
+      ok: true,
+      networkName: 'DIRECT-LS-AB12',
+      passphrase: 'PASSWORD1234',
+      groupOwnerIp: '192.168.49.1',
+      port: 53318,
+      securePort: 53329,
+      fingerprint: 'SHA256:AA:BB',
+      band: '5GHz',
+      transportLabel: 'Wi-Fi Hotspot',
+      upgradeToken: 'tok-abc123',
+      reason: ''
+    });
+  });
 });
 
 describe('Nearby endpoint info', () => {

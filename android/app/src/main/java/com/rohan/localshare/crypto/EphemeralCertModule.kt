@@ -2,11 +2,14 @@ package com.rohan.localshare.crypto
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -98,13 +101,39 @@ class EphemeralCertModule(reactContext: ReactApplicationContext) : ReactContextB
             if (!ks.containsAlias(KEY_ALIAS)) {
                 loadOrCreateKeystorePair()
             }
-            if (!ks.containsAlias(KEY_ALIAS)) return null
+            if (!ks.containsAlias(KEY_ALIAS)) {
+                Log.w(TAG, "AndroidKeyStore alias $KEY_ALIAS missing; TLS listener unavailable")
+                return null
+            }
             val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             kmf.init(ks, null)
             val sslContext = SSLContext.getInstance("TLS")
             sslContext.init(kmf.keyManagers, null, SecureRandom())
-            sslContext.serverSocketFactory.createServerSocket(port)
-        } catch (_: Exception) {
+            val socket = sslContext.serverSocketFactory.createServerSocket()
+            socket.reuseAddress = true
+            try {
+                socket.receiveBufferSize = TLS_SOCKET_RCVBUF_BYTES
+            } catch (bufErr: Exception) {
+                Log.w(TAG, "TLS SO_RCVBUF 2MB failed, trying 1MB: ${bufErr.message}")
+                try {
+                    socket.receiveBufferSize = TLS_FALLBACK_RCVBUF_BYTES
+                } catch (fallbackErr: Exception) {
+                    Log.w(TAG, "TLS SO_RCVBUF 1MB fallback failed: ${fallbackErr.message}")
+                }
+            }
+            socket.bind(InetSocketAddress("0.0.0.0", port))
+            Log.i(TAG, "TLS ServerSocket bound on 0.0.0.0:$port (rcvbuf=${socket.receiveBufferSize})")
+            socket
+        } catch (e: Exception) {
+            Log.e(TAG, "TLS ServerSocket creation failed on port $port", e)
+            if (reactApplicationContext.hasActiveReactInstance()) {
+                reactApplicationContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("TlsListenerError", Arguments.createMap().apply {
+                        putInt("port", port)
+                        putString("error", e.localizedMessage ?: e.javaClass.simpleName)
+                    })
+            }
             null
         }
     }
@@ -132,8 +161,11 @@ class EphemeralCertModule(reactContext: ReactApplicationContext) : ReactContextB
     }
 
     companion object {
+        private const val TAG = "LocalShareCert"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "localshare_identity_key"
+        private const val TLS_SOCKET_RCVBUF_BYTES = 2 * 1024 * 1024
+        private const val TLS_FALLBACK_RCVBUF_BYTES = 1024 * 1024
     }
 }
 

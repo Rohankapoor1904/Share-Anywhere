@@ -17,6 +17,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import android.util.Log
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -76,6 +77,12 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
             return
         }
 
+        if (!adapter.isMultipleAdvertisementSupported) {
+            Log.w(TAG, "BLE multiple advertisement is NOT supported on this device")
+            promise.reject("ERR_BLE_ADV_UNSUPPORTED", "BLE multi-advertisement is not supported on this device")
+            return
+        }
+
         advertiser = adapter.bluetoothLeAdvertiser
         if (advertiser == null) {
             promise.reject("ERR_BLE_ADV_UNSUPPORTED", "BLE Advertising is not supported on this device")
@@ -95,25 +102,35 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
                 .setTimeout(0)
                 .build()
 
-            // Split UUID and serviceData across primary + scanResponse so each stays under 31 bytes.
+            // Legacy BLE advertise packet limit is strictly 31 bytes:
+            // Primary: flags(3) + 128-bit UUID(18) = 21 bytes (<= 31)
+            // ScanResponse: 128-bit service data header(18) + payload(<=10) = 28 bytes (<= 31)
             val primaryData = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
                 .addServiceUuid(parcelUuid)
                 .build()
 
+            val compactPayload = truncateUtf8(payloadStr, MAX_SERVICE_DATA_BYTES)
             val scanResponseData = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
-                .addServiceData(parcelUuid, truncateUtf8(payloadStr, 10))
+                .addServiceData(parcelUuid, compactPayload)
                 .build()
 
             advertiseCallback = object : AdvertiseCallback() {
                 override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                    Log.i(TAG, "BLE advertising started (serviceData=${compactPayload.size}B, primary=21B)")
                     promise.resolve(true)
                 }
 
                 override fun onStartFailure(errorCode: Int) {
+                    val reason = describeAdvertiseError(errorCode)
+                    Log.w(TAG, "BLE advertise failed: code=$errorCode ($reason)")
                     advertiseCallback = null
-                    promise.reject("ERR_BLE_ADV_FAILED", "BLE advertise failed with code: $errorCode")
+                    sendEvent("BleAdvertiseFailed", Arguments.createMap().apply {
+                        putInt("errorCode", errorCode)
+                        putString("reason", reason)
+                    })
+                    promise.reject("ERR_BLE_ADV_FAILED", "BLE advertise failed with code $errorCode: $reason")
                 }
             }
 
@@ -267,6 +284,20 @@ class BleDiscoveryModule(reactContext: ReactApplicationContext) : ReactContextBa
     @ReactMethod
     fun removeListeners(count: Int) {
         // Required for React Native NativeEventEmitter
+    }
+
+    private fun describeAdvertiseError(code: Int): String = when (code) {
+        AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE -> "DATA_TOO_LARGE (>31 bytes)"
+        AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "TOO_MANY_ADVERTISERS"
+        AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED -> "ALREADY_STARTED"
+        AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR -> "INTERNAL_ERROR"
+        AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "FEATURE_UNSUPPORTED"
+        else -> "UNKNOWN($code)"
+    }
+
+    companion object {
+        private const val TAG = "LocalShareBle"
+        private const val MAX_SERVICE_DATA_BYTES = 10
     }
 }
 

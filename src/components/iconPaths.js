@@ -190,6 +190,12 @@ export const ICON_PATHS = {
   'chevron-right': [
     { t: 'path', d: 'M9 6l6 6-6 6' }
   ],
+  'chevron-up': [
+    { t: 'path', d: 'M6 15l6-6 6 6' }
+  ],
+  'chevron-down': [
+    { t: 'path', d: 'M6 9l6 6 6-6' }
+  ],
   refresh: [
     { t: 'path', d: 'M20.5 12a8.5 8.5 0 1 1-2.6-6.1' },
     { t: 'path', d: 'M21 3.5V9h-5.5' }

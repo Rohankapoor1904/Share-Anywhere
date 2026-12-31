@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -7,23 +7,23 @@ import {
   TextInput,
   StyleSheet,
   SafeAreaView,
-  Modal,
-  Image,
   Alert
 } from 'react-native';
 import { useLocalShare } from '../engine/providers';
 import { useTheme } from '../theme';
 import { NativeBridge } from '../native/NativeBridge';
 import TransferTile from '../components/TransferTile';
+import FilePreviewModal, { FileThumbnail } from '../components/FilePreviewModal';
+import TelemetryHud from '../components/TelemetryHud';
 import GlassCard from '../components/GlassCard';
 import EmptyState from '../components/EmptyState';
 import Icon from '../components/Icon';
 import AmbientBackground from '../components/AmbientBackground';
-import { fileTypeIcon } from '../components/iconPaths';
 import { formatBytes, formatSpeed } from '../utils/byteFormat';
 import { defaultLogger } from '../utils/logger';
 
 const logger = defaultLogger;
+const isApkFile = (name) => /\.(apk|xapk|apkm|apks)$/i.test(String(name || ''));
 
 export default function TransfersScreen() {
   const {
@@ -36,7 +36,11 @@ export default function TransfersScreen() {
     connectedPeer,
     pushClipboard,
     liveClipboardEnabled,
-    showToast
+    showToast,
+    telemetryHudEnabled,
+    transferTelemetry,
+    liveUpdateDiagnostics,
+    refreshNetworkDiagnostics
   } = useLocalShare();
   const { theme } = useTheme();
   const [screenTab, setScreenTab] = useState('transfers'); // 'transfers' | 'received' | 'clipboard'
@@ -44,20 +48,32 @@ export default function TransfersScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [category, setCategory] = useState('all');
   const [previewItem, setPreviewItem] = useState(/** @type {any} */ (null));
+  const receivedFilesRef = useRef(receivedFiles);
+  receivedFilesRef.current = receivedFiles;
 
-  const isApkFile = (name) => /\.(apk|xapk|apkm|apks)$/i.test(String(name || ''));
-  const isImageFile = (name) => /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(String(name || ''));
-
-  const resolveLocalFileInfo = (file) => {
+  const resolveLocalFileInfo = useCallback((file) => {
     const name = file.name || file.fileName || 'File';
     let filePath = file.path || file.filePath || file.savedPath || (file.file && file.file.path) || '';
-    if (!filePath && name && Array.isArray(receivedFiles)) {
-      const match = receivedFiles.find((r) => r.name === name && r.path);
+    const files = receivedFilesRef.current;
+    if (!filePath && name && Array.isArray(files)) {
+      const match = files.find((r) => r.name === name && r.path);
       if (match) filePath = match.path;
     }
     const size = file.size || file.totalBytes || file.transferredBytes || 0;
     return { name, filePath, size };
-  };
+  }, []);
+
+  const transferCounts = useMemo(() => {
+    let active = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const t of transfers) {
+      if (t.status === 'in_progress' || t.status === 'queued') active += 1;
+      else if (t.status === 'completed') completed += 1;
+      else if (t.status === 'failed' || t.status === 'cancelled') failed += 1;
+    }
+    return { all: transfers.length, active, completed, failed };
+  }, [transfers]);
 
   const filteredTransfers = useMemo(() => {
     switch (filter) {
@@ -118,10 +134,16 @@ export default function TransfersScreen() {
     return result;
   }, [receivedFiles, category, searchQuery]);
 
-  const activeTransfers = transfers.filter((t) => t.status === 'in_progress');
-  const aggregateSpeed = activeTransfers.reduce((acc, t) => acc + (t.speed || 0), 0);
+  const activeTransfers = useMemo(
+    () => transfers.filter((t) => t.status === 'in_progress'),
+    [transfers]
+  );
+  const aggregateSpeed = useMemo(
+    () => activeTransfers.reduce((acc, t) => acc + (t.speed || 0), 0),
+    [activeTransfers]
+  );
 
-  const handleOpenInApps = async (filePath, name) => {
+  const handleOpenInApps = useCallback(async (filePath, name) => {
     if (!filePath) {
       Alert.alert('File Not Found', `Location for ${name} is not available on this device.`);
       return;
@@ -132,9 +154,9 @@ export default function TransfersScreen() {
       logger.error('Failed to open file with chooser:', err);
       Alert.alert('Open Error', err.message || 'Could not open file.');
     }
-  };
+  }, []);
 
-  const handleOpenFolder = async (filePath, name) => {
+  const handleOpenFolder = useCallback(async (filePath, name) => {
     if (!filePath) {
       Alert.alert('Folder Not Found', `Location for ${name} is not available on this device.`);
       return;
@@ -145,9 +167,9 @@ export default function TransfersScreen() {
       logger.error('Failed to open containing folder:', err);
       Alert.alert('Folder Error', err.message || 'Could not open folder.');
     }
-  };
+  }, []);
 
-  const handleOpenFile = async (file, opts = {}) => {
+  const handleOpenFile = useCallback(async (file, opts = {}) => {
     const info = resolveLocalFileInfo(file);
     if (opts && opts.previewOnly) {
       setPreviewItem(info);
@@ -162,7 +184,54 @@ export default function TransfersScreen() {
       return;
     }
     await handleOpenInApps(info.filePath, info.name);
-  };
+  }, [resolveLocalFileInfo, handleOpenFolder, handleOpenInApps]);
+
+  const transferKeyExtractor = useCallback((item) => item.sessionId, []);
+  const renderTransferItem = useCallback(({ item }) => (
+    <TransferTile
+      transfer={item}
+      onCancel={cancelTransfer}
+      onRetry={retryTransfer}
+      onOpen={handleOpenFile}
+    />
+  ), [cancelTransfer, retryTransfer, handleOpenFile]);
+
+  const receivedKeyExtractor = useCallback(
+    (item, idx) => item.sessionId || item.path || item.id || `${item.name}-${idx}`,
+    []
+  );
+  const renderReceivedItem = useCallback(({ item }) => {
+    return (
+      <GlassCard style={styles.fileCard}>
+        <TouchableOpacity
+          style={styles.fileRow}
+          activeOpacity={0.75}
+          onPress={() => handleOpenFile(item, { previewOnly: true })}
+        >
+          <View style={styles.fileThumbWrap}>
+            <FileThumbnail filePath={item.path} fileName={item.name} size={38} borderRadius={10} />
+          </View>
+          <View style={styles.fileInfo}>
+            <Text style={[styles.fileName, { color: theme.colors.text }]} numberOfLines={1}>
+              {item.name}
+            </Text>
+            <Text style={[styles.fileMeta, { color: theme.colors.textSecondary }]}>
+              {formatBytes(item.size)} • Verified
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={[styles.openBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.cardSolid }]}
+            onPress={() => handleOpenFile(item)}
+          >
+            <Icon name={isApkFile(item.name) ? 'folder' : 'eye'} size={13} color={theme.colors.primary} strokeWidth={2.2} />
+            <Text style={[styles.openBtnText, { color: theme.colors.primary }]}>
+              {isApkFile(item.name) ? 'Folder' : 'Open'}
+            </Text>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </GlassCard>
+    );
+  }, [handleOpenFile, theme.colors]);
 
   const handleCopyClipToPhone = async (text) => {
     try {
@@ -305,6 +374,15 @@ export default function TransfersScreen() {
                 </Text>
               </View>
 
+              {/* Optional Diagnostic Telemetry HUD (toggle in Settings -> Advanced & Diagnostics) */}
+              {telemetryHudEnabled ? (
+                <TelemetryHud
+                  telemetry={transferTelemetry}
+                  liveUpdateDiagnostics={liveUpdateDiagnostics}
+                  onRefresh={refreshNetworkDiagnostics}
+                />
+              ) : null}
+
               {/* Live Bandwidth Banner when active transfers exist */}
               {activeTransfers.length > 0 ? (
                 <View
@@ -328,10 +406,10 @@ export default function TransfersScreen() {
               {/* Filter Chips Bar */}
               <View style={styles.filterBar}>
                 {[
-                  { id: 'all', label: `All (${transfers.length})` },
-                  { id: 'active', label: `Active (${transfers.filter((t) => t.status === 'in_progress' || t.status === 'queued').length})` },
-                  { id: 'completed', label: `Completed (${transfers.filter((t) => t.status === 'completed').length})` },
-                  { id: 'failed', label: `Failed (${transfers.filter((t) => t.status === 'failed' || t.status === 'cancelled').length})` }
+                  { id: 'all', label: `All (${transferCounts.all})` },
+                  { id: 'active', label: `Active (${transferCounts.active})` },
+                  { id: 'completed', label: `Completed (${transferCounts.completed})` },
+                  { id: 'failed', label: `Failed (${transferCounts.failed})` }
                 ].map((item) => {
                   const isSelected = filter === item.id;
                   return (
@@ -361,16 +439,13 @@ export default function TransfersScreen() {
 
               <FlatList
                 data={filteredTransfers}
-                keyExtractor={(item) => item.sessionId}
+                keyExtractor={transferKeyExtractor}
                 contentContainerStyle={styles.listContent}
-                renderItem={({ item }) => (
-                  <TransferTile
-                    transfer={item}
-                    onCancel={cancelTransfer}
-                    onRetry={retryTransfer}
-                    onOpen={handleOpenFile}
-                  />
-                )}
+                removeClippedSubviews
+                initialNumToRender={10}
+                maxToRenderPerBatch={8}
+                windowSize={7}
+                renderItem={renderTransferItem}
                 ListEmptyComponent={
                   <EmptyState
                     title={filter === 'all' ? 'No Active Transfers' : `No ${filter} transfers`}
@@ -444,51 +519,13 @@ export default function TransfersScreen() {
 
               <FlatList
                 data={filteredFiles}
-                keyExtractor={(item, idx) => item.sessionId || item.path || item.id || `${item.name}-${idx}`}
+                keyExtractor={receivedKeyExtractor}
                 contentContainerStyle={styles.listContent}
-                renderItem={({ item }) => {
-                  const thumbUri = item.path && isImageFile(item.name)
-                    ? (item.path.startsWith('file://') ? item.path : `file://${item.path}`)
-                    : '';
-                  return (
-                    <GlassCard style={styles.fileCard}>
-                      <TouchableOpacity
-                        style={styles.fileRow}
-                        activeOpacity={0.75}
-                        onPress={() => handleOpenFile(item, { previewOnly: true })}
-                      >
-                        {thumbUri ? (
-                          <Image
-                            source={{ uri: thumbUri }}
-                            style={[styles.fileThumb, { backgroundColor: theme.colors.fill }]}
-                            resizeMode="cover"
-                          />
-                        ) : (
-                          <View style={[styles.fileTypeBadge, { backgroundColor: theme.colors.primaryGlow, borderColor: 'transparent' }]}>
-                            <Icon name={fileTypeIcon(item.name)} size={18} color={theme.colors.primary} strokeWidth={2} />
-                          </View>
-                        )}
-                        <View style={styles.fileInfo}>
-                          <Text style={[styles.fileName, { color: theme.colors.text }]} numberOfLines={1}>
-                            {item.name}
-                          </Text>
-                          <Text style={[styles.fileMeta, { color: theme.colors.textSecondary }]}>
-                            {formatBytes(item.size)} • Verified
-                          </Text>
-                        </View>
-                        <TouchableOpacity
-                          style={[styles.openBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.cardSolid }]}
-                          onPress={() => handleOpenFile(item)}
-                        >
-                          <Icon name={isApkFile(item.name) ? 'folder' : 'eye'} size={13} color={theme.colors.primary} strokeWidth={2.2} />
-                          <Text style={[styles.openBtnText, { color: theme.colors.primary }]}>
-                            {isApkFile(item.name) ? 'Folder' : 'Open'}
-                          </Text>
-                        </TouchableOpacity>
-                      </TouchableOpacity>
-                    </GlassCard>
-                  );
-                }}
+                removeClippedSubviews
+                initialNumToRender={10}
+                maxToRenderPerBatch={8}
+                windowSize={7}
+                renderItem={renderReceivedItem}
                 ListEmptyComponent={
                   <EmptyState
                     title={category === 'all' ? 'No Received Files' : `No ${category} files`}
@@ -586,102 +623,20 @@ export default function TransfersScreen() {
           )}
         </View>
 
-        {/* Activity / Received File Preview Modal */}
-        <Modal
-          visible={Boolean(previewItem)}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setPreviewItem(null)}
-        >
-          <View style={styles.previewBackdrop}>
-            <View style={[styles.previewCard, { backgroundColor: theme.colors.cardSolid, borderColor: theme.colors.border }]}>
-              <View style={styles.previewHeader}>
-                <Text style={[styles.previewTitle, { color: theme.colors.text }]} numberOfLines={1}>
-                  {previewItem ? previewItem.name : ''}
-                </Text>
-                <TouchableOpacity onPress={() => setPreviewItem(null)} style={styles.previewCloseBtn}>
-                  <Icon name="close" size={18} color={theme.colors.textSecondary} strokeWidth={2.4} />
-                </TouchableOpacity>
-              </View>
-
-              {previewItem && previewItem.filePath && isImageFile(previewItem.name) ? (
-                <Image
-                  source={{ uri: previewItem.filePath.startsWith('file://') ? previewItem.filePath : `file://${previewItem.filePath}` }}
-                  style={[styles.previewImage, { backgroundColor: theme.colors.fill }]}
-                  resizeMode="contain"
-                />
-              ) : previewItem ? (
-                <View style={[styles.previewPlaceholder, { backgroundColor: theme.colors.fill }]}>
-                  <Icon name={fileTypeIcon(previewItem.name)} size={42} color={theme.colors.primary} strokeWidth={1.8} />
-                  <Text style={[styles.previewMetaText, { color: theme.colors.textSecondary }]}>
-                    {formatBytes(previewItem.size)}
-                  </Text>
-                  {previewItem.filePath ? (
-                    <Text style={[styles.previewPathText, { color: theme.colors.textMuted }]} numberOfLines={2}>
-                      {previewItem.filePath}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-
-              {previewItem ? (
-                <View style={styles.previewActions}>
-                  {isApkFile(previewItem.name) ? (
-                    <>
-                      <TouchableOpacity
-                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.primary }]}
-                        onPress={() => {
-                          const target = previewItem;
-                          setPreviewItem(null);
-                          handleOpenFolder(target.filePath, target.name);
-                        }}
-                      >
-                        <Icon name="folder" size={15} color={theme.colors.onPrimary} strokeWidth={2.2} />
-                        <Text style={[styles.previewActionText, { color: theme.colors.onPrimary }]}>Open folder</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.fill }]}
-                        onPress={() => {
-                          const target = previewItem;
-                          setPreviewItem(null);
-                          handleOpenInApps(target.filePath, target.name);
-                        }}
-                      >
-                        <Icon name="download" size={15} color={theme.colors.text} strokeWidth={2.2} />
-                        <Text style={[styles.previewActionText, { color: theme.colors.text }]}>Install / Open with</Text>
-                      </TouchableOpacity>
-                    </>
-                  ) : (
-                    <>
-                      <TouchableOpacity
-                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.primary }]}
-                        onPress={() => {
-                          const target = previewItem;
-                          setPreviewItem(null);
-                          handleOpenInApps(target.filePath, target.name);
-                        }}
-                      >
-                        <Icon name="eye" size={15} color={theme.colors.onPrimary} strokeWidth={2.2} />
-                        <Text style={[styles.previewActionText, { color: theme.colors.onPrimary }]}>Open with…</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.previewActionBtn, { backgroundColor: theme.colors.fill }]}
-                        onPress={() => {
-                          const target = previewItem;
-                          setPreviewItem(null);
-                          handleOpenFolder(target.filePath, target.name);
-                        }}
-                      >
-                        <Icon name="folder" size={15} color={theme.colors.text} strokeWidth={2.2} />
-                        <Text style={[styles.previewActionText, { color: theme.colors.text }]}>Open folder</Text>
-                      </TouchableOpacity>
-                    </>
-                  )}
-                </View>
-              ) : null}
-            </View>
-          </View>
-        </Modal>
+        {/* Rich All-Format File Preview Modal (images, videos, PDFs, audio, text, APKs, archives) */}
+        <FilePreviewModal
+          item={previewItem}
+          isApk={previewItem ? isApkFile(previewItem.name) : false}
+          onClose={() => setPreviewItem(null)}
+          onOpenWith={(target) => {
+            setPreviewItem(null);
+            handleOpenInApps(target.filePath, target.name);
+          }}
+          onOpenFolder={(target) => {
+            setPreviewItem(null);
+            handleOpenFolder(target.filePath, target.name);
+          }}
+        />
       </SafeAreaView>
     </AmbientBackground>
   );
@@ -813,21 +768,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center'
   },
-  fileTypeBadge: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 10
-  },
-  fileThumb: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    borderCurve: 'continuous',
+  fileThumbWrap: {
     marginRight: 10
   },
   fileInfo: {

@@ -46,6 +46,7 @@ function hashToken(token) {
  */
 const PUBLIC_ROUTES = new Set([
   '/v1/info',
+  '/v1/peer/announce',
   '/v1/session',
   '/v1/chunk',
   '/v1/stream',
@@ -170,7 +171,9 @@ class TransferGateway {
    * @param {(file: object) => void} [options.onFileReceived]
    * @param {(clip: object) => void} [options.onClipboardReceived]
    * @param {(peer: object, meta?: { accessToken?: string }) => void} [options.onLiveConnected]
-   * @param {() => void} [options.onLiveDisconnected]
+   * @param {(peer: object) => void} [options.onLivePingRestore]
+   * @param {(meta?: { reason?: string }) => void} [options.onLiveDisconnected]
+   * @param {(peer: object) => void} [options.onPeerAnnounce]
    * @param {{ readText: () => string, writeText: (text: string) => boolean }} [options.clipboardAdapter]
    */
   constructor(options = {}) {
@@ -198,6 +201,7 @@ class TransferGateway {
     this.exposeDrives = options.exposeDrives === true;
     this.pairingCode = options.pairingCode ? String(options.pairingCode) : null;
     this.onConnectRequest = options.onConnectRequest || null;
+    this.onPeerAnnounce = options.onPeerAnnounce || null;
     this.onPairedDevicesChanged = options.onPairedDevicesChanged || null;
     /**
      * Keyed by SHA-256 of the token. `remembered` records survive restarts.
@@ -221,6 +225,7 @@ class TransferGateway {
     this.onFileReceived = options.onFileReceived || null;
     this.onClipboardReceived = options.onClipboardReceived || null;
     this.onLiveConnected = options.onLiveConnected || null;
+    this.onLivePingRestore = options.onLivePingRestore || null;
     this.onLiveDisconnected = options.onLiveDisconnected || null;
     this.clipboardAdapter = options.clipboardAdapter || null;
 
@@ -673,6 +678,31 @@ class TransferGateway {
       if (pathname === '/v1/info' && method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(this.selfDevice.toJSON()));
+        return;
+      }
+
+      if (pathname === '/v1/peer/announce' && method === 'POST') {
+        const body = await this.readJsonBody(req);
+        const peerId = body && typeof body.deviceId === 'string' ? body.deviceId : '';
+        if (peerId && isSafeId(peerId) && peerId !== this.selfDevice.deviceId && typeof this.onPeerAnnounce === 'function') {
+          const remoteIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/i, '');
+          const address = (remoteIp && remoteIp !== '127.0.0.1' && remoteIp !== '::1')
+            ? remoteIp
+            : String(body.address || '');
+          if (address) {
+            this.onPeerAnnounce({
+              deviceId: peerId,
+              displayName: String(body.displayName || `Device (${address})`),
+              address,
+              port: Number(body.port) || protocol.kDefaultPort,
+              securePort: Number(body.securePort) || 0,
+              fingerprint: String(body.fingerprint || ''),
+              platform: String(body.platform || 'android'),
+              discoveryChannel: 'echo'
+            });
+          }
+        }
+        sendJson(res, 200, { ok: true, ...this.selfDevice.toJSON() });
         return;
       }
 
@@ -1352,7 +1382,7 @@ class TransferGateway {
         this.connectedPeer = null;
         if (this.onLiveDisconnected) {
           try {
-            this.onLiveDisconnected();
+            this.onLiveDisconnected({ reason: 'peer' });
           } catch (err) {
             logCallbackError('onLiveDisconnected', err);
           }
@@ -1363,8 +1393,27 @@ class TransferGateway {
       }
 
       if (pathname === '/v1/live/ping' && (method === 'GET' || method === 'POST')) {
+        const pingToken = this.getRequestToken(req, url);
+        const tokenRec = pingToken ? this.getAccessRecord(pingToken) : null;
+        if (tokenRec && !this.connectedPeer && this.onLivePingRestore) {
+          try {
+            this.onLivePingRestore({
+              deviceId: tokenRec.deviceId,
+              displayName: tokenRec.displayName,
+              platform: tokenRec.platform,
+              address: this.remoteAddress(req)
+            });
+          } catch (err) {
+            logCallbackError('onLivePingRestore', err);
+          }
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ok', pong: true, timestamp: Date.now() }));
+        res.end(JSON.stringify({
+          status: 'ok',
+          pong: true,
+          connected: Boolean(this.connectedPeer),
+          timestamp: Date.now()
+        }));
         return;
       }
 

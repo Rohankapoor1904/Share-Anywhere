@@ -8,7 +8,8 @@ const {
   TransferForegroundService,
   StorageModule,
   NearbyModule,
-  OfflinePcModule
+  OfflinePcModule,
+  WifiDirectModule
 } = NativeModules;
 
 /** Native NearbyModule event name -> handler key passed to subscribeNearby(). */
@@ -46,7 +47,14 @@ class NativeEventsManager {
     onClipboardChanged,
     onClipboardSynced,
     onLivePeerConnected,
-    onLivePeerDisconnected
+    onLivePeerDisconnected,
+    onTransferTelemetry,
+    onTransferActivityChanged,
+    onBleAdvertiseFailed,
+    onWifiDirectGroupFormed,
+    onLocalNetworkLost,
+    onCancelTransferRequested,
+    onDirectWifiReleaseRequested
   }) {
     if (Platform.OS !== 'android') {
       return () => {};
@@ -58,6 +66,7 @@ class NativeEventsManager {
     const clientEmitter = TransferClientModule ? new NativeEventEmitter(TransferClientModule) : null;
     const serviceEmitter = TransferForegroundService ? new NativeEventEmitter(TransferForegroundService) : null;
     const storageEmitter = StorageModule ? new NativeEventEmitter(StorageModule) : null;
+    const wifiDirectEmitter = WifiDirectModule ? new NativeEventEmitter(WifiDirectModule) : null;
 
     if (nsdEmitter && onPeerFound) {
       this.subscriptions.push(nsdEmitter.addListener('PeerFound', onPeerFound));
@@ -103,6 +112,27 @@ class NativeEventsManager {
     }
     if (serverEmitter && onLivePeerDisconnected) {
       this.subscriptions.push(serverEmitter.addListener('LivePeerDisconnected', onLivePeerDisconnected));
+    }
+    if (clientEmitter && onTransferTelemetry) {
+      this.subscriptions.push(clientEmitter.addListener('TransferTelemetry', onTransferTelemetry));
+    }
+    if (serverEmitter && onTransferActivityChanged) {
+      this.subscriptions.push(serverEmitter.addListener('TransferActivityChanged', onTransferActivityChanged));
+    }
+    if (bleEmitter && onBleAdvertiseFailed) {
+      this.subscriptions.push(bleEmitter.addListener('BleAdvertiseFailed', onBleAdvertiseFailed));
+    }
+    if (wifiDirectEmitter && onWifiDirectGroupFormed) {
+      this.subscriptions.push(wifiDirectEmitter.addListener('WifiDirectGroupFormed', onWifiDirectGroupFormed));
+    }
+    if (wifiDirectEmitter && onLocalNetworkLost) {
+      this.subscriptions.push(wifiDirectEmitter.addListener('LocalNetworkLost', onLocalNetworkLost));
+    }
+    if (serviceEmitter && onCancelTransferRequested) {
+      this.subscriptions.push(serviceEmitter.addListener('CancelTransferRequested', onCancelTransferRequested));
+    }
+    if (serverEmitter && onDirectWifiReleaseRequested) {
+      this.subscriptions.push(serverEmitter.addListener('DirectWifiReleaseRequested', onDirectWifiReleaseRequested));
     }
 
     return () => this.unsubscribeAll();

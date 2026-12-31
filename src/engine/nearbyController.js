@@ -34,7 +34,8 @@ import {
   TransferCancelledError,
   IntegrityCheckFailedError,
   NetworkTimeoutError,
-  TrustMismatchError
+  TrustMismatchError,
+  DirectWifiUpgradeFailedError
 } from '../utils/errors';
 import {
   kNearbyOfferTimeoutMs,
@@ -51,9 +52,28 @@ const ORPHAN_PAYLOAD_GRACE_MS = 10000;
 const IDLE_DISCONNECT_MS = 4000;
 /** Throughput is classified after this much of a file has streamed. */
 const BANDWIDTH_SAMPLE_MS = 3000;
-const BANDWIDTH_UPGRADE_WAIT_MS = 2500;
+const BANDWIDTH_UPGRADE_WAIT_MS = 12000;
+const DIRECT_WIFI_UPGRADE_MIN_BYTES = 256 * 1024;
+const DIRECT_WIFI_UPGRADE_TIMEOUT_MS = 45000;
+const DIRECT_WIFI_IDLE_KEEPALIVE_MS = 60000;
+const MAX_AUTO_BLUETOOTH_FALLBACK_BYTES = 2 * 1024 * 1024;
+const LARGE_FILE_DEFER_HASH_BYTES = 25 * 1024 * 1024;
+const RECEIVER_SCAN_TEARDOWN_MS = 250;
+const SENDER_NEARBY_DISCONNECT_SETTLE_MS = 350;
 const SLOW_BYTES_PER_SEC = 512 * 1024;
 const FAST_BYTES_PER_SEC = 2 * 1024 * 1024;
+
+export const DIRECT_WIFI_UPGRADE_FAILED_EVENT = 'DIRECT_WIFI_UPGRADE_FAILED';
+
+function isTransientUpgradeError(reason) {
+  return /ERR_HOTSPOT_NO_IP|ERR_P2P_CREATE_FAILED|ERR_WIFI_DHCP_TIMEOUT|timeout|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/i.test(
+    String(reason || '')
+  );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * Engine-facing name of the event that carries the 4-digit Nearby verification code.
@@ -123,8 +143,25 @@ export class NearbyController {
    * @param {(peer: object) => void} [options.onPeerSeen]
    * @param {(endpointId: string, deviceId: string) => void} [options.onPeerGone]
    * @param {(endpointId: string, quality: string) => void} [options.onPeerBandwidth]
+   * @param {(token: string, deviceId: string, ttlMs?: number) => void} [options.onRegisterUpgradeToken]
+   * @param {(peer: object, files: Array<object>, upgradeToken: string) => Promise<any>} [options.onDirectWifiUpgradeSend]
+   * @param {(patch: object) => void} [options.onTelemetry]
+   * @param {(byteCount?: number) => Promise<string>} [options.tokenGenerator]
    */
-  constructor({ events, pairing, trustStore, selfDevice, transport, onPeerSeen, onPeerGone, onPeerBandwidth }) {
+  constructor({
+    events,
+    pairing,
+    trustStore,
+    selfDevice,
+    transport,
+    onPeerSeen,
+    onPeerGone,
+    onPeerBandwidth,
+    onRegisterUpgradeToken,
+    onDirectWifiUpgradeSend,
+    onTelemetry,
+    tokenGenerator
+  }) {
     this.events = events;
     this.pairing = pairing;
     this.trustStore = trustStore;
@@ -133,6 +170,10 @@ export class NearbyController {
     this.onPeerSeen = onPeerSeen || (() => {});
     this.onPeerGone = onPeerGone || (() => {});
     this.onPeerBandwidth = onPeerBandwidth || (() => {});
+    this.onRegisterUpgradeToken = onRegisterUpgradeToken || null;
+    this.onDirectWifiUpgradeSend = onDirectWifiUpgradeSend || null;
+    this.onTelemetry = onTelemetry || (() => {});
+    this.tokenGenerator = tokenGenerator || null;
 
     this.supported = false;
     this.unsupportedReason = '';
@@ -152,6 +193,9 @@ export class NearbyController {
     this.incomingPayloads = new Map();
     /** @type {Set<any>} */
     this.timers = new Set();
+    /** @type {any} */
+    this._directWifiIdleTimer = null;
+    this._receiverOwnsDirectWifiGroup = false;
   }
 
   // -----------------------------------------------------------------------------------
@@ -240,6 +284,8 @@ export class NearbyController {
     }
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    this._directWifiIdleTimer = null;
+    this._receiverOwnsDirectWifiGroup = false;
     this.active = false;
     if (this.supported) {
       await this.transport.stopAll();
@@ -277,14 +323,17 @@ export class NearbyController {
    * Send files to a Nearby peer. Resolves when every file is verified by the receiver.
    * @param {object} peer - Peer with an endpointId.
    * @param {Array<object>} files - Staged files ({ name, size, type, path|uri|id, sha256? }).
+   * @param {object} [options]
+   * @param {boolean} [options.allowSlowBluetoothFallback=false]
    */
-  async send(peer, files) {
+  async send(peer, files, options = {}) {
     if (!peer || !peer.endpointId) {
       throw new Error('This device is not reachable over Nearby');
     }
     if (!files || files.length === 0) {
       throw new Error('No files provided for send operation');
     }
+    const allowSlowBluetoothFallback = Boolean(options && options.allowSlowBluetoothFallback);
     const endpointId = peer.endpointId;
     const sessionId = `nb-tx-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
     const session = {
@@ -296,7 +345,8 @@ export class NearbyController {
       answerWaiter: null,
       /** @type {Map<string, any>} */
       ackWaiters: new Map(),
-      currentPayloadId: ''
+      currentPayloadId: '',
+      nearbyDisconnectedForDirectWifi: false
     };
     this.outgoing.set(sessionId, session);
 
@@ -327,17 +377,20 @@ export class NearbyController {
         const f = files[idx];
         const source = f.path || f.uri || f.id || '';
         if (!source) throw new Error(`Missing local file reference for ${f.name}`);
+        const fileSize = Number(f.size) || 0;
         let sha256 = f.sha256 || '';
-        if (!sha256) {
+        // Defer upfront SHA-256 on large files (>25 MB) so the offer prompt appears immediately;
+        // integrity is still computed before FILE_DONE and verified on ACK.
+        if (!sha256 && fileSize <= LARGE_FILE_DEFER_HASH_BYTES) {
           const hashed = await this.transport.hashFile(source);
           sha256 = hashed && hashed.sha256 ? String(hashed.sha256) : '';
+          if (!sha256) throw new Error(`Could not compute SHA-256 for ${f.name}`);
         }
-        if (!sha256) throw new Error(`Could not compute SHA-256 for ${f.name}`);
         this._throwIfCancelled(session);
         descriptors.push(new FileDescriptor({
           fileId: `f-${sessionId}-${idx}`,
           fileName: f.name,
-          fileSize: f.size || 0,
+          fileSize,
           mimeType: f.type || 'application/octet-stream',
           sha256
         }));
@@ -350,6 +403,62 @@ export class NearbyController {
       const answer = await session.answerWaiter.promise;
       if (!answer.accepted) {
         throw new PairingRejectedError(answer.reason || 'Peer declined the transfer', ep.remote.deviceId);
+      }
+
+      // Smart Wi-Fi Direct upgrade order:
+      // 1) Let Google Nearby P2P_POINT_TO_POINT complete its automatic zero-popup Wi-Fi Direct /
+      //    SoftAP upgrade once per session (12s total window counted from connectedAt).
+      // 2) If Nearby is still not HIGH, hand off the radio cleanly to our custom 5GHz
+      //    LocalOnlyHotspot / WifiP2pManager + BoundSocket parallel TCP (/v1/range) path.
+      const totalBytes = descriptors.reduce((acc, d) => acc + (d.fileSize || 0), 0);
+      if (this.transport.supportsBandwidthUpgrade && ep.bandwidthQuality !== 'HIGH' && totalBytes >= DIRECT_WIFI_UPGRADE_MIN_BYTES) {
+        await this._waitForBandwidthUpgrade(ep, session);
+        this._throwIfCancelled(session);
+      }
+      if (ep.bandwidthQuality === 'HIGH') {
+        this.onTelemetry({
+          transportLabel: 'Nearby Wi-Fi',
+          discoveryMethod: 'nearby'
+        });
+        this.events.emit('NEARBY_TRANSPORT_STATUS', { message: 'Fast Nearby Wi-Fi link active' });
+      } else if (this.transport.supportsDirectWifiUpgrade && this.onDirectWifiUpgradeSend && totalBytes >= DIRECT_WIFI_UPGRADE_MIN_BYTES) {
+        this.events.emit('NEARBY_TRANSPORT_STATUS', { message: 'Starting 5GHz Wi-Fi hotspot for fast transfer…' });
+        const upgradeResult = await this._trySendOverDirectWifi(session, ep, files, totalBytes);
+        if (upgradeResult.ok) {
+          logger.info(`Nearby session ${sessionId} completed over Direct 5GHz Wi-Fi upgrade`);
+          return;
+        }
+        const canAutoFallback =
+          !session.nearbyDisconnectedForDirectWifi &&
+          (totalBytes <= MAX_AUTO_BLUETOOTH_FALLBACK_BYTES || allowSlowBluetoothFallback);
+        if (!canAutoFallback) {
+          const reason = upgradeResult.reason || 'wifi_upgrade_failed';
+          const upgradeErr = new DirectWifiUpgradeFailedError(reason, {
+            canRetryWifi: true,
+            canForceBluetooth: !session.nearbyDisconnectedForDirectWifi
+          });
+          this.events.emit(DIRECT_WIFI_UPGRADE_FAILED_EVENT, {
+            sessionId,
+            peer,
+            files,
+            totalBytes,
+            reason,
+            canRetryWifi: true,
+            canForceBluetooth: !session.nearbyDisconnectedForDirectWifi
+          });
+          throw upgradeErr;
+        }
+        this.onTelemetry({
+          transportLabel: totalBytes <= MAX_AUTO_BLUETOOTH_FALLBACK_BYTES
+            ? 'Nearby Bluetooth (Small File)'
+            : 'Nearby Bluetooth (Manual Fallback)',
+          disconnectReason: `DirectWifiUpgradeFallback: ${upgradeResult.reason || 'unknown'}`
+        });
+        this.events.emit('NEARBY_TRANSPORT_STATUS', {
+          message: totalBytes <= MAX_AUTO_BLUETOOTH_FALLBACK_BYTES
+            ? 'Using Bluetooth for small file'
+            : 'Sending slowly over Bluetooth'
+        });
       }
 
       for (let idx = 0; idx < descriptors.length; idx++) {
@@ -365,13 +474,23 @@ export class NearbyController {
       if (session.cancelledBy) {
         throw new TransferCancelledError(sessionId, session.cancelledBy);
       }
-      this._rejectAll(session, err);
+      let reportErr = err;
+      if (err && /STATUS_ENDPOINT_UNKNOWN|\b8011\b/i.test(String(err.message || ''))) {
+        const staleEp = this.endpoints.get(endpointId);
+        if (staleEp) {
+          this.endpoints.delete(endpointId);
+          this.onPeerGone(endpointId, staleEp.deviceId);
+        }
+        reportErr = new Error('That device went out of range or refreshed its connection. Wait a moment for it to reappear, then try again.');
+      }
+      this._rejectAll(session, reportErr);
       this.events.emit(EngineEventType.TRANSFER_FAILED, {
         sessionId,
-        errorMessage: err.message,
+        errorMessage: reportErr.message,
+        errorCode: reportErr.code || '',
         direction: 'send'
       });
-      throw err;
+      throw reportErr;
     } finally {
       this.outgoing.delete(sessionId);
       for (const [payloadId, record] of this.outgoingPayloads.entries()) {
@@ -402,14 +521,6 @@ export class NearbyController {
     });
     session.currentPayloadId = payloadId;
 
-    // Wait briefly for Nearby Connections to upgrade from Bluetooth to Wi-Fi Direct/Hotspot
-    // before sending large files so bytes don't start crawling on the slow BT channel.
-    const ep = this.endpoints.get(session.endpointId);
-    if (this.transport.supportsBandwidthUpgrade && ep && ep.bandwidthQuality !== 'HIGH' && desc.fileSize > 256 * 1024) {
-      await this._waitForBandwidthUpgrade(ep, session);
-      this._throwIfCancelled(session);
-    }
-
     // Announce before the bytes flow; the receiver tolerates either arrival order.
     await this.transport.sendControl(session.endpointId, encodeControl({
       t: NearbyMessageType.FILE_START,
@@ -420,6 +531,16 @@ export class NearbyController {
     await this.transport.sendPreparedFile(session.endpointId, payloadId);
     await transferWaiter.promise;
     session.currentPayloadId = '';
+
+    // Large files deferred upfront hashing so the approval dialog appeared immediately.
+    if (!desc.sha256) {
+      const hashed = await this.transport.hashFile(source);
+      const computed = hashed && hashed.sha256 ? String(hashed.sha256) : '';
+      if (!computed) {
+        throw new Error(`Could not compute SHA-256 for ${desc.fileName}`);
+      }
+      desc.sha256 = computed;
+    }
 
     const ackWaiter = this._wait(session, `nearby_ack_${desc.fileId}`, kNearbyAckTimeoutMs);
     session.ackWaiters.set(desc.fileId, ackWaiter);
@@ -565,10 +686,12 @@ export class NearbyController {
       // Keep a hello that already arrived: payloads can be delivered as soon as the
       // link was accepted, slightly before this callback fires.
       ep.state = 'connected';
+      ep.connectedAt = Date.now();
       this._run(this._sendControl(endpointId, this._hello()), 'hello');
       return;
     }
     ep.state = 'discovered';
+    ep.connectedAt = 0;
     if (ep.connectWaiter) {
       ep.connectWaiter.reject(new Error(`Could not connect over Nearby: ${statusMessage || 'rejected'}`));
     }
@@ -582,6 +705,7 @@ export class NearbyController {
       ep.state = 'discovered';
       ep.remote = null;
       ep.bandwidthQuality = '';
+      ep.connectedAt = 0;
       if (ep.upgradeWaiter) {
         ep.upgradeWaiter.resolve('disconnected');
         ep.upgradeWaiter = null;
@@ -589,10 +713,23 @@ export class NearbyController {
       if (ep.connectWaiter) ep.connectWaiter.reject(lost);
     }
     for (const session of Array.from(this.outgoing.values())) {
-      if (session.endpointId === endpointId) this._rejectAll(session, lost);
+      // Do not fail an outgoing session that intentionally disconnected Nearby for direct Wi-Fi.
+      if (session.endpointId === endpointId && !session.nearbyDisconnectedForDirectWifi) {
+        this._rejectAll(session, lost);
+      }
     }
     for (const session of Array.from(this.incoming.values())) {
-      if (session.endpointId === endpointId) this._failIncoming(session, lost.message);
+      if (session.endpointId === endpointId) {
+        // When handing over to our custom Hotspot/Wi-Fi Direct group, keep the receiver group
+        // alive on its idle timer rather than failing the session on intentional Nearby disconnect.
+        if (session.ownsDirectWifiGroup) {
+          logger.info(`Nearby disconnected during active direct Wi-Fi session ${session.sessionId}; keeping Wi-Fi group alive`);
+          this.incoming.delete(session.sessionId);
+          this._armDirectWifiIdleTimer();
+          continue;
+        }
+        this._failIncoming(session, lost.message);
+      }
     }
     for (const [payloadId, record] of this.incomingPayloads.entries()) {
       if (record.endpointId === endpointId) {
@@ -632,6 +769,14 @@ export class NearbyController {
         if (session && session.answerWaiter) session.answerWaiter.resolve(msg);
         break;
       }
+      case NearbyMessageType.DIRECT_WIFI_REQ:
+        this._run(this._handleDirectWifiReq(ep, msg), 'direct wifi group setup');
+        break;
+      case NearbyMessageType.DIRECT_WIFI_READY: {
+        const session = this._outgoingFor(ep, msg.sessionId);
+        if (session && session.directWifiWaiter) session.directWifiWaiter.resolve(msg);
+        break;
+      }
       case NearbyMessageType.FILE_START:
         this._handleFileStart(ep, msg);
         break;
@@ -655,10 +800,18 @@ export class NearbyController {
   _onBandwidthChanged({ endpointId, quality }) {
     const ep = this.endpoints.get(endpointId);
     if (!ep) return;
-    const normalized = String(quality || '').toUpperCase();
+    const normalized = String(quality || 'UNKNOWN').toUpperCase();
     ep.bandwidthQuality = normalized;
+    logger.info(`Nearby bandwidth changed for ${endpointId}: ${normalized}`);
     if (normalized === 'HIGH' || normalized === 'LOW') {
       this.onPeerBandwidth(endpointId, normalized);
+    }
+    if (normalized === 'MEDIUM') {
+      this.onTelemetry({ transportLabel: 'Nearby Medium' });
+    } else if (normalized === 'HIGH') {
+      this.onTelemetry({ transportLabel: 'Nearby Wi-Fi' });
+    } else if (normalized === 'LOW') {
+      this.onTelemetry({ transportLabel: 'Nearby Bluetooth' });
     }
     if (normalized === 'HIGH' && ep.upgradeWaiter) {
       ep.upgradeWaiter.resolve('HIGH');
@@ -668,12 +821,15 @@ export class NearbyController {
 
   async _waitForBandwidthUpgrade(ep, session) {
     if (ep.bandwidthQuality === 'HIGH') return;
+    const elapsedSinceConnect = Date.now() - (ep.connectedAt || Date.now());
+    const remainingMs = Math.max(0, BANDWIDTH_UPGRADE_WAIT_MS - elapsedSinceConnect);
+    if (remainingMs <= 0) return;
     if (!ep.upgradeWaiter) {
       const waiter = createWaiter('nearby_bandwidth_upgrade', 0);
       const timer = this._later(() => {
         if (ep.upgradeWaiter === waiter) ep.upgradeWaiter = null;
         waiter.resolve('timeout');
-      }, BANDWIDTH_UPGRADE_WAIT_MS);
+      }, remainingMs);
       waiter.promise.finally(() => {
         clearTimeout(timer);
         this.timers.delete(timer);
@@ -922,9 +1078,291 @@ export class NearbyController {
     if (record) this._run(this._maybeVerify(session, record), 'verify received file');
   }
 
+  async _setTransferOrUpgradeActive(active) {
+    if (typeof this.transport.setTransferOrUpgradeActive === 'function') {
+      try {
+        await this.transport.setTransferOrUpgradeActive(Boolean(active));
+      } catch (err) {
+        logger.debug(`setTransferOrUpgradeActive(${active}) warning:`, err && err.message ? err.message : err);
+      }
+    }
+  }
+
+  async _generateUpgradeToken() {
+    if (typeof this.tokenGenerator === 'function') {
+      const tok = await this.tokenGenerator(16);
+      if (tok) return String(tok);
+    }
+    if (typeof this.transport.generateSecureToken === 'function') {
+      try {
+        const tok = await this.transport.generateSecureToken(16);
+        if (tok) return String(tok);
+      } catch (err) {
+        logger.warn('Native secure token generation failed, falling back to Web Crypto:', err.message);
+      }
+    }
+    const cryptoObj = typeof global !== 'undefined' ? /** @type {*} */ (global).crypto : null;
+    if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+      const buf = new Uint8Array(16);
+      cryptoObj.getRandomValues(buf);
+      return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    throw new Error('No CSPRNG available for direct Wi-Fi upgrade token generation');
+  }
+
+  _clearDirectWifiIdleTimer() {
+    if (this._directWifiIdleTimer) {
+      clearTimeout(this._directWifiIdleTimer);
+      this.timers.delete(this._directWifiIdleTimer);
+      this._directWifiIdleTimer = null;
+    }
+  }
+
+  _armDirectWifiIdleTimer() {
+    this._clearDirectWifiIdleTimer();
+    this._directWifiIdleTimer = this._later(() => {
+      this._directWifiIdleTimer = null;
+      this._teardownReceiverDirectWifiGroup();
+    }, DIRECT_WIFI_IDLE_KEEPALIVE_MS);
+  }
+
+  /** Called by LocalShareNode when POST /v1/upgrade/release arrives or direct activity finishes. */
+  notifyDirectWifiActivity(releaseNow = false) {
+    if (!this._receiverOwnsDirectWifiGroup) return;
+    if (releaseNow) {
+      this._armDirectWifiIdleTimer();
+    } else {
+      this._armDirectWifiIdleTimer();
+    }
+  }
+
+  _teardownReceiverDirectWifiGroup() {
+    this._clearDirectWifiIdleTimer();
+    if (!this._receiverOwnsDirectWifiGroup) return;
+    this._receiverOwnsDirectWifiGroup = false;
+    if (typeof this.transport.removeDirectWifiGroup === 'function') {
+      this._run(this.transport.removeDirectWifiGroup(), 'remove direct wifi group');
+    }
+    this._run(this._setTransferOrUpgradeActive(false), 'resume nearby after direct wifi');
+  }
+
+  async _releaseDirectWifiPeer(directPeer, upgradeToken) {
+    if (!directPeer || !directPeer.address || typeof fetch !== 'function') return;
+    const baseUrl = directPeer.useTls && directPeer.securePort
+      ? `https://${directPeer.address}:${directPeer.securePort}`
+      : `http://${directPeer.address}:${directPeer.port || 53318}`;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+    try {
+      await fetch(`${baseUrl}/v1/upgrade/release`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(upgradeToken ? { 'x-localshare-upgrade-token': upgradeToken } : {})
+        },
+        body: JSON.stringify({ upgradeToken: upgradeToken || '', action: 'idle_keepalive' }),
+        signal: controller ? controller.signal : undefined
+      });
+    } catch (err) {
+      logger.debug('Direct Wi-Fi release signal skipped:', err && err.message ? err.message : err);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async _trySendOverDirectWifi(session, ep, files, totalBytes) {
+    if (
+      !this.transport.supportsDirectWifiUpgrade ||
+      !this.onDirectWifiUpgradeSend ||
+      typeof this.transport.connectDirectWifi !== 'function' ||
+      totalBytes < DIRECT_WIFI_UPGRADE_MIN_BYTES
+    ) {
+      return { ok: false, reason: 'unsupported' };
+    }
+
+    let connectedDirect = false;
+    let lastReason = 'wifi_upgrade_failed';
+    let lastReady = null;
+    let directPeer = null;
+
+    await this._setTransferOrUpgradeActive(true);
+    try {
+      // Allow 1 automatic retry for transient group-creation or DHCP/socket failures.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        this._throwIfCancelled(session);
+        try {
+          if (!lastReady && !session.nearbyDisconnectedForDirectWifi) {
+            session.directWifiWaiter = this._wait(session, 'direct_wifi_ready', DIRECT_WIFI_UPGRADE_TIMEOUT_MS);
+            await this.transport.sendControl(session.endpointId, encodeControl({
+              t: NearbyMessageType.DIRECT_WIFI_REQ,
+              sessionId: session.sessionId
+            }));
+            const ready = await session.directWifiWaiter.promise;
+            session.directWifiWaiter = null;
+            this._throwIfCancelled(session);
+
+            if (!ready || !ready.ok || !ready.networkName || !ready.groupOwnerIp) {
+              lastReason = ready && ready.reason ? ready.reason : 'peer_unavailable';
+              if (attempt === 0 && isTransientUpgradeError(lastReason)) {
+                logger.info(`Direct Wi-Fi group creation transient error (${lastReason}); retrying once`);
+                await sleep(400);
+                continue;
+              }
+              return { ok: false, reason: lastReason };
+            }
+            lastReady = ready;
+          }
+
+          const ready = lastReady;
+          const transportLabel = ready.transportLabel || (ready.networkName && ready.networkName.startsWith('DIRECT-') ? 'Wi-Fi Direct' : 'Wi-Fi Hotspot');
+          this.onTelemetry({
+            discoveryMethod: 'nearby+wifi',
+            transportLabel,
+            band: ready.band || 'Unknown'
+          });
+
+          // Disconnect Nearby BEFORE calling WifiNetworkSpecifier so Play Services never
+          // competes with the custom hotspot/P2P link or 4-stream TCP transfer on the Wi-Fi chip.
+          if (!session.nearbyDisconnectedForDirectWifi) {
+            session.nearbyDisconnectedForDirectWifi = true;
+            this._run(this.transport.disconnect(session.endpointId), 'disconnect nearby for direct wifi');
+            await sleep(SENDER_NEARBY_DISCONNECT_SETTLE_MS);
+            this._throwIfCancelled(session);
+          }
+
+          const joinInfo = await this.transport.connectDirectWifi(
+            ready.networkName,
+            ready.passphrase || '',
+            transportLabel
+          );
+          connectedDirect = true;
+          this.onTelemetry({
+            transportLabel,
+            band: ready.band || 'Unknown',
+            boundInterface: (joinInfo && joinInfo.interfaceName) || 'local-hotspot'
+          });
+          this.events.emit('NEARBY_TRANSPORT_STATUS', {
+            message: `Connected via ${transportLabel}${ready.band && ready.band !== 'Unknown' ? ` (${ready.band})` : ''}`
+          });
+
+          directPeer = {
+            deviceId: ep.remote ? ep.remote.deviceId : ep.deviceId,
+            displayName: ep.remote ? ep.remote.displayName : ep.displayName,
+            address: ready.groupOwnerIp,
+            port: ready.port || 53318,
+            securePort: ready.securePort || 0,
+            fingerprint: ready.fingerprint || (ep.remote && ep.remote.fingerprint) || '',
+            platform: (ep.remote && ep.remote.platform) || 'android',
+            useTls: Boolean(ready.securePort && ready.securePort > 0 && ready.fingerprint)
+          };
+
+          await this.onDirectWifiUpgradeSend(directPeer, files, ready.upgradeToken || '');
+          return { ok: true, reason: '' };
+        } catch (err) {
+          if (session.cancelledBy) throw err;
+          lastReason = err && err.message ? err.message : String(err);
+          logger.warn(`Direct 5GHz Wi-Fi upgrade attempt ${attempt + 1} failed (${lastReason})`);
+          if (connectedDirect && typeof this.transport.releaseDirectWifi === 'function') {
+            connectedDirect = false;
+            this._run(this.transport.releaseDirectWifi(), 'release direct wifi before retry');
+          }
+          if (attempt === 0 && isTransientUpgradeError(lastReason)) {
+            await sleep(500);
+            continue;
+          }
+          return { ok: false, reason: lastReason };
+        }
+      }
+      return { ok: false, reason: lastReason };
+    } finally {
+      session.directWifiWaiter = null;
+      if (connectedDirect && directPeer && lastReady) {
+        await this._releaseDirectWifiPeer(directPeer, lastReady.upgradeToken || '');
+      }
+      if (connectedDirect && typeof this.transport.releaseDirectWifi === 'function') {
+        this._run(this.transport.releaseDirectWifi(), 'release direct wifi network');
+      }
+      await this._setTransferOrUpgradeActive(false);
+    }
+  }
+
+  async _handleDirectWifiReq(ep, msg) {
+    const session = this.incoming.get(msg.sessionId);
+    if (!session || session.endpointId !== ep.endpointId || !session.accepted || session.cancelled) {
+      await this._sendControl(ep.endpointId, {
+        t: NearbyMessageType.DIRECT_WIFI_READY,
+        sessionId: msg.sessionId,
+        ok: false,
+        reason: 'session_not_approved'
+      });
+      return;
+    }
+    if (!this.transport.supportsDirectWifiUpgrade || typeof this.transport.startDirectWifiGroup !== 'function') {
+      await this._sendControl(ep.endpointId, {
+        t: NearbyMessageType.DIRECT_WIFI_READY,
+        sessionId: msg.sessionId,
+        ok: false,
+        reason: 'unsupported_on_receiver'
+      });
+      return;
+    }
+    try {
+      await this._setTransferOrUpgradeActive(true);
+      await sleep(RECEIVER_SCAN_TEARDOWN_MS);
+      const group = await this.transport.startDirectWifiGroup();
+      session.ownsDirectWifiGroup = true;
+      this._receiverOwnsDirectWifiGroup = true;
+      this._armDirectWifiIdleTimer();
+      const upgradeToken = await this._generateUpgradeToken();
+      if (this.onRegisterUpgradeToken && ep.remote && ep.remote.deviceId) {
+        this.onRegisterUpgradeToken(upgradeToken, ep.remote.deviceId, 180000);
+      }
+      const groupLabel = (group && group.transportLabel) ||
+        (group && group.networkName && group.networkName.startsWith('DIRECT-') ? 'Wi-Fi Direct' : 'Wi-Fi Hotspot');
+      this.onTelemetry({
+        discoveryMethod: 'nearby+wifi',
+        transportLabel: groupLabel,
+        band: (group && group.band) || 'Unknown',
+        boundInterface: (group && group.interfaceName) || 'local-hotspot'
+      });
+      await this._sendControl(ep.endpointId, {
+        t: NearbyMessageType.DIRECT_WIFI_READY,
+        sessionId: msg.sessionId,
+        ok: true,
+        networkName: String((group && group.networkName) || ''),
+        passphrase: String((group && group.passphrase) || ''),
+        groupOwnerIp: String((group && group.groupOwnerIp) || '192.168.49.1'),
+        port: Number(this.selfDevice.port) || 53318,
+        securePort: Number(this.selfDevice.securePort) || 0,
+        fingerprint: String(this.selfDevice.fingerprint || ''),
+        band: String((group && group.band) || 'Unknown'),
+        transportLabel: groupLabel,
+        upgradeToken
+      });
+    } catch (err) {
+      const reason = err && err.message ? err.message : 'group_create_failed';
+      logger.warn(`Failed creating fast Wi-Fi hotspot/P2P group for upgrade: ${reason}`);
+      await this._setTransferOrUpgradeActive(false);
+      await this._sendControl(ep.endpointId, {
+        t: NearbyMessageType.DIRECT_WIFI_READY,
+        sessionId: msg.sessionId,
+        ok: false,
+        reason: String(reason).slice(0, 200)
+      });
+    }
+  }
+
   _handleRemoteCancel(ep, msg) {
     const inc = this.incoming.get(msg.sessionId);
     if (inc && inc.endpointId === ep.endpointId) {
+      if (msg.reason === 'direct_wifi_done') {
+        if (inc.ownsDirectWifiGroup && typeof this.transport.removeDirectWifiGroup === 'function') {
+          inc.ownsDirectWifiGroup = false;
+          this._run(this.transport.removeDirectWifiGroup(), 'remove direct wifi group');
+        }
+        this.incoming.delete(inc.sessionId);
+        return;
+      }
       this._cancelIncoming(inc);
       return;
     }
@@ -1012,6 +1450,7 @@ export class NearbyController {
       fileName: saved.fileName || record.fileName,
       totalBytes: saved.fileSize,
       transferredBytes: saved.fileSize,
+      filePath: saved.savedPath,
       status: 'completed',
       direction: 'receive',
       file: {
@@ -1075,6 +1514,7 @@ export class NearbyController {
         isIncoming: false,
         remote: null,
         connectWaiter: null,
+        connectedAt: 0,
         bandwidthQuality: '',
         upgradeWaiter: null
       };
@@ -1124,6 +1564,10 @@ export class NearbyController {
     if (session.cancelled || session.finished) return;
     session.cancelled = true;
     if (session.timer) clearTimeout(session.timer);
+    if (session.ownsDirectWifiGroup && typeof this.transport.removeDirectWifiGroup === 'function') {
+      session.ownsDirectWifiGroup = false;
+      this._run(this.transport.removeDirectWifiGroup(), 'remove direct wifi group');
+    }
     this.incoming.delete(session.sessionId);
     this._discardSessionPayloads(session);
     this.events.emit(EngineEventType.TRANSFER_CANCELLED, { sessionId: session.sessionId, direction: 'receive' });
@@ -1133,6 +1577,10 @@ export class NearbyController {
     if (session.finished || session.cancelled) return;
     session.finished = true;
     if (session.timer) clearTimeout(session.timer);
+    if (session.ownsDirectWifiGroup && typeof this.transport.removeDirectWifiGroup === 'function') {
+      session.ownsDirectWifiGroup = false;
+      this._run(this.transport.removeDirectWifiGroup(), 'remove direct wifi group');
+    }
     this.incoming.delete(session.sessionId);
     this._discardSessionPayloads(session);
     if (session.accepted) {

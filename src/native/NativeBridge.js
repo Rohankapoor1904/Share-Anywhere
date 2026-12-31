@@ -48,6 +48,19 @@ export const NativeBridge = {
     return { pin: String(pinNum) };
   },
 
+  async generateRandomToken(byteCount = 16) {
+    if (PinModule && PinModule.generateRandomToken) {
+      return PinModule.generateRandomToken(byteCount);
+    }
+    const cryptoObj = typeof global !== 'undefined' ? /** @type {*} */ (global).crypto : null;
+    if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+      const buf = new Uint8Array(Math.max(8, Math.min(64, byteCount)));
+      cryptoObj.getRandomValues(buf);
+      return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    throw new Error('No CSPRNG available for token generation');
+  },
+
   async constantTimeCompare(a, b) {
     if (PinModule && PinModule.constantTimeCompare) {
       return PinModule.constantTimeCompare(a, b);
@@ -79,6 +92,95 @@ export const NativeBridge = {
     if (NsdDiscoveryModule && NsdDiscoveryModule.stopDiscovery) {
       return NsdDiscoveryModule.stopDiscovery();
     }
+  },
+
+  async pauseMdnsDiscovery() {
+    if (NsdDiscoveryModule && NsdDiscoveryModule.pauseDiscovery) {
+      return NsdDiscoveryModule.pauseDiscovery();
+    }
+  },
+
+  async resumeMdnsDiscovery() {
+    if (NsdDiscoveryModule && NsdDiscoveryModule.resumeDiscovery) {
+      return NsdDiscoveryModule.resumeDiscovery();
+    }
+  },
+
+  async sendUdpEcho(targetIp, payloadJson = '') {
+    if (NsdDiscoveryModule && NsdDiscoveryModule.sendUnicastEcho) {
+      return NsdDiscoveryModule.sendUnicastEcho(targetIp, payloadJson);
+    }
+    return false;
+  },
+
+  async getActiveIpv4Addresses() {
+    if (NsdDiscoveryModule && NsdDiscoveryModule.getActiveIpv4Addresses) {
+      return NsdDiscoveryModule.getActiveIpv4Addresses();
+    }
+    return [];
+  },
+
+  // Wi-Fi Direct (5GHz) & WifiNetworkSpecifier binding
+  async p2pStartGroup5Ghz() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.startFastHotspotOrDirect) {
+      return mod.startFastHotspotOrDirect();
+    }
+    if (mod && mod.startGroup5Ghz) {
+      return mod.startGroup5Ghz();
+    }
+    throw new Error('WifiDirectModule is not available');
+  },
+
+  async p2pStartPeerDiscovery() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.startPeerDiscovery) {
+      return mod.startPeerDiscovery();
+    }
+  },
+
+  async p2pPausePeerDiscovery() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.pausePeerDiscovery) {
+      return mod.pausePeerDiscovery();
+    }
+  },
+
+  async p2pResumePeerDiscovery() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.resumePeerDiscovery) {
+      return mod.resumePeerDiscovery();
+    }
+  },
+
+  async p2pRemoveGroup() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.removeGroup) {
+      return mod.removeGroup();
+    }
+  },
+
+  async connectToLocalWifi(ssid, passphrase, transportLabel = 'Wi-Fi Direct') {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.connectToLocalWifi) {
+      return mod.connectToLocalWifi(ssid, passphrase || '', transportLabel);
+    }
+    throw new Error('WifiDirectModule.connectToLocalWifi is not available');
+  },
+
+  async releaseBoundNetwork() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.releaseBoundNetwork) {
+      return mod.releaseBoundNetwork();
+    }
+  },
+
+  async getNetworkDiagnostics() {
+    const mod = NativeModules.WifiDirectModule;
+    if (mod && mod.getNetworkDiagnostics) {
+      return mod.getNetworkDiagnostics();
+    }
+    return null;
   },
 
   // BLE
@@ -119,10 +221,175 @@ export const NativeBridge = {
     }
   },
 
+  updateForegroundProgressRich(title, content, progress, fileName, detailText, speedText, etaText) {
+    if (TransferForegroundService && TransferForegroundService.updateProgressRich) {
+      TransferForegroundService.updateProgressRich(
+        title,
+        content,
+        progress,
+        fileName || '',
+        detailText || '',
+        speedText || '',
+        etaText || ''
+      );
+      return;
+    }
+    if (TransferForegroundService && TransferForegroundService.updateProgress) {
+      TransferForegroundService.updateProgress(title, content, progress);
+    }
+  },
+
+  startKeepAlive(peerName) {
+    if (TransferForegroundService && TransferForegroundService.startKeepAlive) {
+      TransferForegroundService.startKeepAlive(peerName || 'paired device');
+    }
+  },
+
+  stopKeepAlive() {
+    if (TransferForegroundService && TransferForegroundService.stopKeepAlive) {
+      TransferForegroundService.stopKeepAlive();
+    }
+  },
+
+  async setCompanionModeEnabled(enabled) {
+    if (TransferForegroundService && TransferForegroundService.setCompanionModeEnabled) {
+      return TransferForegroundService.setCompanionModeEnabled(Boolean(enabled));
+    }
+    return Boolean(enabled);
+  },
+
+  async isCompanionModeEnabled() {
+    if (TransferForegroundService && TransferForegroundService.isCompanionModeEnabled) {
+      return TransferForegroundService.isCompanionModeEnabled();
+    }
+    return false;
+  },
+
+  async setBgClipboardSyncEnabled(enabled) {
+    if (TransferForegroundService && TransferForegroundService.setBgClipboardSyncEnabled) {
+      return TransferForegroundService.setBgClipboardSyncEnabled(Boolean(enabled));
+    }
+    return Boolean(enabled);
+  },
+
+  async saveBgPeer(peer, accessToken = '', clipboardSyncEnabled = true) {
+    if (TransferForegroundService && TransferForegroundService.saveBgPeer && peer && peer.address) {
+      TransferForegroundService.saveBgPeer(
+        String(peer.deviceId || peer.address),
+        String(peer.displayName || peer.address),
+        String(peer.address),
+        Number(peer.port) || 53318,
+        String(accessToken || ''),
+        Boolean(clipboardSyncEnabled)
+      );
+    }
+  },
+
+  removeBgPeer(deviceId) {
+    if (TransferForegroundService && TransferForegroundService.removeBgPeer && deviceId) {
+      TransferForegroundService.removeBgPeer(String(deviceId));
+    }
+  },
+
+  async isAccessibilityClipboardEnabled() {
+    if (TransferForegroundService && TransferForegroundService.isAccessibilityClipboardEnabled) {
+      return TransferForegroundService.isAccessibilityClipboardEnabled();
+    }
+    return false;
+  },
+
+  async openAccessibilitySettings() {
+    if (TransferForegroundService && TransferForegroundService.openAccessibilitySettings) {
+      return TransferForegroundService.openAccessibilitySettings();
+    }
+    return false;
+  },
+
+  async openOemAutostartSettings() {
+    if (TransferForegroundService && TransferForegroundService.openOemAutostartSettings) {
+      return TransferForegroundService.openOemAutostartSettings();
+    }
+    return false;
+  },
+
+  async isIgnoringBatteryOptimizations() {
+    if (TransferForegroundService && TransferForegroundService.isIgnoringBatteryOptimizations) {
+      return TransferForegroundService.isIgnoringBatteryOptimizations();
+    }
+    return true;
+  },
+
+  async requestIgnoreBatteryOptimizations() {
+    if (TransferForegroundService && TransferForegroundService.requestIgnoreBatteryOptimizations) {
+      return TransferForegroundService.requestIgnoreBatteryOptimizations();
+    }
+    return false;
+  },
+
   stopForegroundService() {
     if (TransferForegroundService && TransferForegroundService.stopService) {
       TransferForegroundService.stopService();
     }
+  },
+
+  clearAllNotifications() {
+    if (TransferForegroundService && TransferForegroundService.clearAllNotifications) {
+      TransferForegroundService.clearAllNotifications();
+    }
+  },
+
+  dismissRequestNotification(sessionId) {
+    if (TransferForegroundService && TransferForegroundService.dismissRequestNotification && sessionId) {
+      TransferForegroundService.dismissRequestNotification(sessionId);
+    }
+  },
+
+  showTerminalNotification(title, content) {
+    if (TransferForegroundService && TransferForegroundService.showTerminalNotification) {
+      TransferForegroundService.showTerminalNotification(title, content);
+    }
+  },
+
+  async canDrawOverlays() {
+    if (TransferForegroundService && TransferForegroundService.canDrawOverlays) {
+      return TransferForegroundService.canDrawOverlays();
+    }
+    return false;
+  },
+
+  async requestOverlayPermission() {
+    if (TransferForegroundService && TransferForegroundService.requestOverlayPermission) {
+      return TransferForegroundService.requestOverlayPermission();
+    }
+    return false;
+  },
+
+  async openLiveUpdatesSettings() {
+    if (TransferForegroundService && TransferForegroundService.openLiveUpdatesSettings) {
+      return TransferForegroundService.openLiveUpdatesSettings();
+    }
+    return false;
+  },
+
+  async setDynamicIslandMode(mode) {
+    if (TransferForegroundService && TransferForegroundService.setDynamicIslandMode) {
+      return TransferForegroundService.setDynamicIslandMode(mode);
+    }
+    return mode;
+  },
+
+  async getDynamicIslandMode() {
+    if (TransferForegroundService && TransferForegroundService.getDynamicIslandMode) {
+      return TransferForegroundService.getDynamicIslandMode();
+    }
+    return 'auto';
+  },
+
+  async getLiveUpdateDiagnostics() {
+    if (TransferForegroundService && TransferForegroundService.getLiveUpdateDiagnostics) {
+      return TransferForegroundService.getLiveUpdateDiagnostics();
+    }
+    return null;
   },
 
   // Native Transfer Server
@@ -175,8 +442,8 @@ export const NativeBridge = {
   },
 
   // Native sender: reads the file once, hashes as it goes. useStream sends the whole
-  // remainder in one request (/v1/stream); otherwise sequential chunkSize PUTs to /v1/chunk.
-  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false, sessionToken = '', expectedFingerprint = '') {
+  // remainder in one request (/v1/stream); parallelAllowed enables 4-stream striping (/v1/range) for >10 MB.
+  async sendFileStream(baseUrl, sessionId, fileId, fileUri, fileName, totalBytes, startOffset = 0, chunkSize = 4194304, useStream = false, sessionToken = '', expectedFingerprint = '', parallelAllowed = false) {
     if (TransferClientModule && TransferClientModule.sendFileStream) {
       return TransferClientModule.sendFileStream(
         baseUrl,
@@ -189,7 +456,8 @@ export const NativeBridge = {
         chunkSize,
         Boolean(useStream),
         sessionToken || '',
-        expectedFingerprint || ''
+        expectedFingerprint || '',
+        Boolean(parallelAllowed)
       );
     }
     throw new Error('TransferClientModule.sendFileStream is not available');
@@ -222,6 +490,13 @@ export const NativeBridge = {
       return StorageModule.listReceivedFiles();
     }
     return [];
+  },
+
+  async getFilePreview(filePath, maxDim = 640) {
+    if (StorageModule && StorageModule.getFilePreview && filePath) {
+      return StorageModule.getFilePreview(filePath, Math.round(Number(maxDim) || 640));
+    }
+    return null;
   },
 
   async getFileSize(fileUri) {
@@ -374,6 +649,13 @@ export const NativeBridge = {
     if (NearbyModule && NearbyModule.stopAll) {
       return NearbyModule.stopAll();
     }
+  },
+
+  async nearbySetTransferOrUpgradeActive(active) {
+    if (NearbyModule && NearbyModule.setTransferOrUpgradeActive) {
+      return NearbyModule.setTransferOrUpgradeActive(Boolean(active));
+    }
+    return false;
   },
 
   async nearbyRequestConnection(endpointId, endpointInfo) {

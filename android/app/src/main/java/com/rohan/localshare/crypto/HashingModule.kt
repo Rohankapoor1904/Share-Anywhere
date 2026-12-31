@@ -115,13 +115,17 @@ class HashingModule(reactContext: ReactApplicationContext) : ReactContextBaseJav
 
     companion object {
         fun computeSha256(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(512 * 1024)
             FileInputStream(file).use { fis ->
-                var read: Int
-                while (fis.read(buffer).also { read = it } != -1) {
-                    digest.update(buffer, 0, read)
-                }
+                return computeSha256(fis)
+            }
+        }
+
+        fun computeSha256(stream: InputStream): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(1024 * 1024)
+            var read: Int
+            while (stream.read(buffer).also { read = it } != -1) {
+                digest.update(buffer, 0, read)
             }
             return digest.digest().joinToString("") { String.format("%02x", it) }
         }

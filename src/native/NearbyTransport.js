@@ -7,7 +7,14 @@ import { NativeEvents } from './NativeEvents';
  */
 export const NativeNearbyTransport = {
   supportsBandwidthUpgrade: true,
+  supportsDirectWifiUpgrade: true,
   isSupported: () => NativeBridge.nearbyIsSupported(),
+  startDirectWifiGroup: () => NativeBridge.p2pStartGroup5Ghz(),
+  connectDirectWifi: (ssid, passphrase, label) => NativeBridge.connectToLocalWifi(ssid, passphrase, label),
+  releaseDirectWifi: () => NativeBridge.releaseBoundNetwork(),
+  removeDirectWifiGroup: () => NativeBridge.p2pRemoveGroup(),
+  setTransferOrUpgradeActive: (active) => NativeBridge.nearbySetTransferOrUpgradeActive(active),
+  generateSecureToken: (byteCount = 16) => NativeBridge.generateRandomToken(byteCount),
   startAdvertising: (endpointInfo) => NativeBridge.nearbyStartAdvertising(endpointInfo),
   startDiscovery: () => NativeBridge.nearbyStartDiscovery(),
   stopAdvertising: () => NativeBridge.nearbyStopAdvertising(),

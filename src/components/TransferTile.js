@@ -1,13 +1,12 @@
-import React, { useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Animated, StyleSheet, Image, Alert } from 'react-native';
+import React from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Alert } from 'react-native';
 import GlassCard from './GlassCard';
 import Icon from './Icon';
+import { FileThumbnail } from './FilePreviewModal';
 import { fileTypeIcon } from './iconPaths';
 import { formatBytes, formatSpeed, formatEta } from '../utils/byteFormat';
 import { NativeBridge } from '../native/NativeBridge';
 import { useTheme } from '../theme';
-
-const AnimatedView = /** @type {any} */ (Animated.View);
 
 /** @param {number} percent */
 function clampPercent(percent) {
@@ -35,7 +34,7 @@ function clampPercent(percent) {
  * @param {(sessionId: string) => void} [props.onRetry]
  * @param {(transfer: object, options?: { previewOnly?: boolean }) => void} [props.onOpen]
  */
-export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
+function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
   const { theme } = useTheme();
 
   const {
@@ -56,22 +55,8 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
   const remainingBytes = Math.max(0, totalBytes - transferredBytes);
   const eta = status === 'in_progress' ? formatEta(remainingBytes, speed) : '--';
 
-  // Animate the fill width so each progress tick glides instead of jumping.
-  const progressAnim = useRef(new Animated.Value(percent)).current;
-  useEffect(() => {
-    Animated.timing(progressAnim, {
-      toValue: percent,
-      duration: 250,
-      useNativeDriver: false
-    }).start();
-  }, [percent, progressAnim]);
-
   const iconName = fileTypeIcon(fileName);
   const localPath = transfer.filePath || transfer.savedPath || transfer.path || (transfer.file && transfer.file.path) || '';
-  const isImageFile = /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(fileName);
-  const imageUri = localPath
-    ? (localPath.startsWith('file://') || localPath.startsWith('content://') ? localPath : `file://${localPath}`)
-    : '';
 
   const handleOpenFallback = async () => {
     if (!localPath) {
@@ -101,12 +86,10 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
           disabled={!canOpenOrPreview}
           onPress={() => (onOpen ? onOpen(transfer, { previewOnly: true }) : handleOpenFallback())}
         >
-          {isImageFile && imageUri ? (
-            <Image
-              source={{ uri: imageUri }}
-              style={[styles.completedThumb, { backgroundColor: theme.colors.fill }]}
-              resizeMode="cover"
-            />
+          {localPath ? (
+            <View style={styles.completedThumbWrap}>
+              <FileThumbnail filePath={localPath} fileName={fileName} size={40} borderRadius={10} />
+            </View>
           ) : (
             <View style={[styles.completedGlyph, { backgroundColor: theme.colors.fill }]}>
               <Icon name={iconName} size={18} color={theme.colors.textSecondary} strokeWidth={1.9} />
@@ -184,18 +167,20 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
         ) : null}
       </View>
 
-      {/* Sleek thin animated progress bar (4px height) */}
+      {/* Deterministic progress bar (avoids interrupted percentage Animated.timing drops on Android) */}
       {!isFailed ? (
-        <View style={[styles.progressBarTrack, { backgroundColor: theme.colors.fillStrong }]}>
-          <AnimatedView
+        <View
+          accessibilityRole="progressbar"
+          accessibilityValue={{ min: 0, max: 100, now: percent }}
+          style={[styles.progressBarTrack, { backgroundColor: theme.colors.fillStrong }]}
+        >
+          <View
             style={[
               styles.progressBarFill,
               {
                 backgroundColor: statusColor,
-                width: progressAnim.interpolate({
-                  inputRange: [0, 100],
-                  outputRange: ['0%', '100%']
-                })
+                width: `${percent}%`,
+                minWidth: percent > 0 ? 8 : 0
               }
             ]}
           />
@@ -226,6 +211,37 @@ export default function TransferTile({ transfer, onCancel, onRetry, onOpen }) {
   );
 }
 
+/**
+ * Skip re-rendering completed or unchanged tiles during high-frequency
+ * progress ticks on sibling transfers.
+ * @param {any} prev
+ * @param {any} next
+ */
+function areTransferTilePropsEqual(prev, next) {
+  if (prev.onCancel !== next.onCancel || prev.onRetry !== next.onRetry || prev.onOpen !== next.onOpen) {
+    return false;
+  }
+  const a = prev.transfer;
+  const b = next.transfer;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aFilePath = a.filePath || a.savedPath || a.path || (a.file && a.file.path) || '';
+  const bFilePath = b.filePath || b.savedPath || b.path || (b.file && b.file.path) || '';
+  return (
+    a.sessionId === b.sessionId &&
+    a.status === b.status &&
+    a.transferredBytes === b.transferredBytes &&
+    a.totalBytes === b.totalBytes &&
+    a.speed === b.speed &&
+    a.fileName === b.fileName &&
+    a.errorMessage === b.errorMessage &&
+    a.direction === b.direction &&
+    aFilePath === bFilePath
+  );
+}
+
+export default React.memo(TransferTile, areTransferTilePropsEqual);
+
 const styles = StyleSheet.create({
   card: {
     marginVertical: 4
@@ -246,11 +262,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 10
   },
-  completedThumb: {
-    width: 40,
-    height: 40,
-    borderRadius: 10,
-    borderCurve: 'continuous',
+  completedThumbWrap: {
     marginRight: 10
   },
   completedInfo: {
@@ -327,15 +339,17 @@ const styles = StyleSheet.create({
     marginLeft: 4
   },
   progressBarTrack: {
-    height: 4,
-    borderRadius: 2,
+    width: '100%',
+    height: 6,
+    borderRadius: 3,
     overflow: 'hidden',
+    flexDirection: 'row',
     marginTop: 10,
     marginBottom: 6
   },
   progressBarFill: {
     height: '100%',
-    borderRadius: 2
+    borderRadius: 3
   },
   activeMetricsRow: {
     flexDirection: 'row',

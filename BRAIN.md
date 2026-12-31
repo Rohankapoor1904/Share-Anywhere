@@ -9,8 +9,8 @@
 ## Session Handoff (Read First)
 - **Resume point:** `docs/audit/SESSION_HANDOFF.md`
 - **Latest audit:** integration entry in `docs/audit/change_log.md`
-- **Verified state:** type-check and lint exit 0; 22/22 unit suites (188/188); 9/9 integration suites (82/82); Android JUnit `:app:testDebugUnitTest` (`BUILD SUCCESSFUL`).
-- **Status:** Step 1 transfer-robustness fixes + Entry `2026-12-30.2` (offline Nearby discovery, mutual QR sync, faster discovery) + Entry `2026-12-30.3` (PC preserves phone callback `accessToken` on inbound `/v1/live/connect`, forwards real HTTP errors + 30s timeout on `/api/remote-categories` / `category-counts` / `search`, rebuilt Windows `.exe` + installer) are verified. Pending: live PC+phone verification with the freshly rebuilt Desktop app + iOS layer (`ios/` absent; macOS/EAS required for Xcode build).
+- **Verified state:** type-check and lint exit 0; 22/22 unit suites (192/192); 9/9 integration suites (82/82); Android `:app:testDebugUnitTest` + `:app:assembleRelease` (`BUILD SUCCESSFUL`).
+- **Status:** Entry `2026-12-30.5`–`2026-12-30.15` implemented & verified (`type-check`, `lint`, unit `nearbyProtocol` 13/13 after `transportLabel` contract update, prior 21/21 passing suites, integration 9/9 `82/82`, Android `:app:testDebugUnitTest` + `:app:assembleRelease` `BUILD SUCCESSFUL`). Entry `.15` closes the `startDiscovery()`/`_initNearby()` BLE contention race by stopping standalone BLE inside `_startNearby()`, adds `startFastHotspotOrDirect()` in `WifiDirectModule` preferring `LocalOnlyHotspot` (5GHz SoftAP) before falling back to `WifiP2pManager.startGroup5Ghz()`, adds `reuseAddress` on `EphemeralCertModule.createServerSocket()`, lowers Nearby `HIGH` wait to 5s, adds `transportLabel` + `NEARBY_TRANSPORT_STATUS` live toast feedback, and logs `NearbyBandwidthChanged`. Pending: physical 2-phone offline RF speed test + iOS layer (`ios/` absent; macOS/EAS required).
 - **Blocked verification:** `detox` is not installed; physical Android/PC multi-device LAN/hotspot tests remain pending (`BLOCKED.md`).
 
 ## Current State
@@ -122,11 +122,11 @@
     - **Daylight Pristine** (id: `daylight`, crisp high-contrast light theme)
   - Interactive visual Theme Selector on `SettingsScreen` with live preview swatches and AsyncStorage persistence (`@localshare:theme_id`).
   - Dynamic React Navigation sync: active tab bar highlights, themed header backgrounds, and status bar styles (`light` / `dark`).
-- **Android Release APKs** (rebuilt 2026-12-30, Entry `2026-12-30.4`):
-  - **Primary Phone APK (arm64-v8a)**: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk` (18.71 MB, SHA256: `79EA1E9F6C319BC92A198D259F338E1B5B1A55B572BABDAC20AE406838EF4A2C`)
-  - **Emulator / WSA APK (x86_64)**: `android/app/build/outputs/apk/release/app-x86_64-release.apk` (19.18 MB, SHA256: `83BEA8EC5BDDFB9D2B336E6EAC79B44DD6039F05338ABBC80369FE32F94EA27B`)
-  - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (17.53 MB, SHA256: `F5CC0CF5EB00EC715198DE57DD138CC487CE4824185D8F254172F49C5A147CF6`)
-  - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (38.45 MB, SHA256: `197E0E998F00A77B6BB7802ABD28C1A4B56A327DAB60D85E2AC045D99AF3C28A`)
+- **Android Release APKs** (rebuilt 2026-12-30, Entry `2026-12-30.15`):
+  - **Primary Phone APK (arm64-v8a)**: `android/app/build/outputs/apk/release/app-arm64-v8a-release.apk` (18.79 MB, SHA256: `E96A85309510F7D031B0A4AE3D055EF6A0B2B3A343F3CBEF95DCA0BF2DC79235`)
+  - **Emulator / WSA APK (x86_64)**: `android/app/build/outputs/apk/release/app-x86_64-release.apk` (19.26 MB, SHA256: `B632B04504ABBD5A48ED62175E2A1702B738E3285408894A5B4577FF285594A8`)
+  - **Legacy ARM APK (armeabi-v7a)**: `android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk` (17.61 MB, SHA256: `98F690668558FFF24936FB93D1BEDB84A400622A75A44EDD3A674DF4BD7E0B51`)
+  - **Universal APK**: `android/app/build/outputs/apk/release/app-universal-release.apk` (38.53 MB, SHA256: `591CEF0BF18F13C4441EA95DCA72F0B3B05C966672F64767C734506904269F2C`)
 - **Test Suite**:
   - Unit Tests: 185/185 passing across 22 suites (`npm test -- --runInBand`).
   - Integration Tests: 81/81 passing across 9 suites on real sockets (`npm run test:integration`).

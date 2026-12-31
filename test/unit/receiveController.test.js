@@ -181,4 +181,55 @@ describe('ReceiveController Incoming Session Tests (§6, §8)', () => {
 
     expect(controller.incomingSessions.has('sess-done')).toBe(false);
   });
+
+  test('direct Wi-Fi upgrade token is device-scoped, retry-safe within TTL, and cleared on session finish', async () => {
+    const { controller } = buildController();
+    controller.registerOneTimeUpgradeToken('upg-12345', 'phone-a', 180000);
+
+    // Wrong device must fail WITHOUT deleting the legitimate device's token.
+    const wrongDevice = await controller.handleIncomingSession({
+      sessionId: 'sess-wrong',
+      pin: 'upg-12345',
+      sender: { deviceId: 'phone-evil', fingerprint: 'FP-E', displayName: 'Evil', port: 53318 },
+      files: [{ fileId: 'f-1', fileName: 'big.bin', fileSize: 1024 }]
+    });
+    expect(wrongDevice.accepted).toBe(false);
+    expect(controller.upgradeTokens.has('upg-12345')).toBe(true);
+
+    // Legitimate device succeeds on first attempt AND on a transient handshake retry within TTL.
+    const first = await controller.handleIncomingSession({
+      sessionId: 'sess-ok',
+      pin: 'upg-12345',
+      sender: { deviceId: 'phone-a', fingerprint: 'FP-A', displayName: 'Phone A', port: 53318 },
+      files: [{ fileId: 'f-2', fileName: 'big.bin', fileSize: 1024 }]
+    });
+    expect(first.accepted).toBe(true);
+
+    const retry = await controller.handleIncomingSession({
+      sessionId: 'sess-ok',
+      pin: 'upg-12345',
+      sender: { deviceId: 'phone-a', fingerprint: 'FP-A', displayName: 'Phone A', port: 53318 },
+      files: [{ fileId: 'f-2', fileName: 'big.bin', fileSize: 1024 }]
+    });
+    expect(retry.accepted).toBe(true);
+
+    // Completing the bound session releases the token so future replay fails.
+    controller.handleFileReceived({
+      sessionId: 'sess-ok',
+      fileId: 'f-2',
+      fileName: 'big.bin',
+      savedPath: '/tmp/big.bin',
+      fileSize: 1024,
+      totalBytes: 1024
+    });
+    expect(controller.upgradeTokens.has('upg-12345')).toBe(false);
+
+    const replay = await controller.handleIncomingSession({
+      sessionId: 'sess-replay',
+      pin: 'upg-12345',
+      sender: { deviceId: 'phone-a', fingerprint: 'FP-A', displayName: 'Phone A', port: 53318 },
+      files: [{ fileId: 'f-3', fileName: 'big.bin', fileSize: 1024 }]
+    });
+    expect(replay.accepted).toBe(false);
+  });
 });

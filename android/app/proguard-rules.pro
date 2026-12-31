@@ -19,7 +19,14 @@
 -keep class com.rohan.localshare.** { *; }
 -keep class com.janeasystems.** { *; }
 
+# Google Nearby Connections
+-keep class com.google.android.gms.nearby.** { *; }
+-keep interface com.google.android.gms.nearby.** { *; }
+-dontwarn com.google.android.gms.nearby.**
+
 # OkHttp & Conscrypt
+-keep class okhttp3.** { *; }
+-keep interface okhttp3.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn javax.annotation.**

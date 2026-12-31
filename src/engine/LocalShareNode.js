@@ -14,13 +14,14 @@ import { NativeEvents } from '../native/NativeEvents';
 import { NativeNearbyTransport } from '../native/NearbyTransport';
 import { NativePcBootstrapTransport } from '../native/PcBootstrapTransport';
 import { generateDeviceName, sanitizeDeviceName } from '../utils/deviceName';
-import { requestDiscoveryPermissions } from '../utils/permissions';
+import { requestDiscoveryPermissions, needsLocationServiceForNearby } from '../utils/permissions';
 import {
   kDefaultPort,
-  kPeerStaleMs
+  kPeerStaleMs,
+  kBleServiceUuid
 } from '../utils/protocol';
 import { defaultLogger } from '../utils/logger';
-import { formatBytes } from '../utils/byteFormat';
+import { formatBytes, formatEta } from '../utils/byteFormat';
 
 const logger = defaultLogger;
 
@@ -133,6 +134,9 @@ export class LocalShareNode {
     this.nearbyError = '';
     this.nearbyBluetoothOn = true;
     this.nearbyLocationOn = true;
+    this._nearbyInitialized = false;
+    this._bleStarted = false;
+    this._delayedSubnetTimer = null;
     this.nearby = new NearbyController({
       events: this.events,
       pairing: this.pairing,
@@ -141,7 +145,13 @@ export class LocalShareNode {
       transport: options.nearbyTransport || NativeNearbyTransport,
       onPeerSeen: (peer) => this._handlePeerSighting(peer),
       onPeerGone: (endpointId, deviceId) => this._handleNearbyGone(endpointId, deviceId),
-      onPeerBandwidth: (endpointId, quality) => this._handleNearbyBandwidth(endpointId, quality)
+      onPeerBandwidth: (endpointId, quality) => this._handleNearbyBandwidth(endpointId, quality),
+      onRegisterUpgradeToken: (token, deviceId, ttlMs) =>
+        this.receiveController.registerOneTimeUpgradeToken(token, deviceId, ttlMs),
+      onDirectWifiUpgradeSend: (directPeer, files, upgradeToken) =>
+        this.sendController.send(directPeer, files, upgradeToken ? { pin: upgradeToken } : {}),
+      onTelemetry: (patch) => this._recordTelemetry(patch),
+      tokenGenerator: (byteCount) => NativeBridge.generateRandomToken(byteCount)
     });
 
     // "Connect a PC without Wi-Fi": BLE handshake + phone hotspot.
@@ -171,6 +181,26 @@ export class LocalShareNode {
     /** @type {string} */
     this.detectedLocalIp = '';
     this.discovering = false;
+    this.discoveryPausedForTransfer = false;
+    this.activeRadioQuietRefs = 0;
+    this._lastEchoAt = new Map();
+    this._lastDiscoveryMethod = 'none';
+    this.transferTelemetry = {
+      discoveryMethod: 'none',
+      transportLabel: 'LAN',
+      band: 'Unknown',
+      frequencyMhz: -1,
+      linkSpeedMbps: -1,
+      boundInterface: '',
+      realtimeBps: 0,
+      avgBps: 0,
+      retryCount: 0,
+      disconnectReason: '',
+      resumeOffset: 0,
+      streamCount: 1,
+      notificationStatus: 'Idle',
+      updatedAt: 0
+    };
     this.serverStarted = false;
     this.serverError = '';
     this._serverStartPromise = null;
@@ -181,6 +211,7 @@ export class LocalShareNode {
     this.connectedPeer = null;
     this.liveClipboardEnabled = true;
     this.autoReconnectEnabled = true;
+    this.userDisconnected = false;
     this.lastConnectedPeer = null;
     this.clipboardHistory = [];
     this.pingIntervalId = null;
@@ -427,17 +458,20 @@ export class LocalShareNode {
         if (peerInfo && peerInfo.accessToken) {
           setPeerAccessToken(peerInfo, peerInfo.accessToken);
         }
+        this.userDisconnected = false;
         this.connectedPeer = peerInfo;
         this.refreshPeerLastSeen(peerInfo.deviceId);
         this._startLiveHeartbeat(peerInfo);
         if (NativeBridge.isAvailable()) {
           NativeBridge.startClipboardMonitoring();
+          NativeBridge.startKeepAlive(peerInfo.displayName || peerInfo.address || 'PC');
         }
         // A PC joining this phone's hotspot completes an offline PC session.
         this.pcBootstrap.handleLiveConnected(peerInfo);
         this.events.emit('LIVE_STATUS_CHANGED', { connected: true, peer: peerInfo });
       },
       onLivePeerDisconnected: () => {
+        this.userDisconnected = true;
         this.connectedPeer = null;
         if (this.pingIntervalId) {
           clearInterval(this.pingIntervalId);
@@ -445,9 +479,55 @@ export class LocalShareNode {
         }
         if (NativeBridge.isAvailable()) {
           NativeBridge.stopClipboardMonitoring();
+          NativeBridge.stopKeepAlive();
         }
         this.pcBootstrap.handleLiveDisconnected();
         this.events.emit('LIVE_STATUS_CHANGED', { connected: false, peer: null });
+      },
+      onTransferTelemetry: (payload) => {
+        this._recordTelemetry(payload);
+      },
+      onTransferActivityChanged: ({ active }) => {
+        if (active) {
+          this._enterTransferRadioQuiet();
+        } else {
+          this._exitTransferRadioQuiet();
+        }
+      },
+      onBleAdvertiseFailed: ({ errorCode, reason }) => {
+        logger.warn(`BLE advertise failed (code=${errorCode}): ${reason}`);
+      },
+      onWifiDirectGroupFormed: (info) => {
+        if (info && info.groupFormed) {
+          this._recordTelemetry({
+            transportLabel: 'Wi-Fi Direct',
+            band: info.band || 'Unknown',
+            frequencyMhz: info.frequencyMhz || -1,
+            boundInterface: info.interfaceName || ''
+          });
+        }
+      },
+      onLocalNetworkLost: ({ ssid, reason }) => {
+        logger.warn(`Bound local Wi-Fi network lost (${ssid}): ${reason}`);
+        this._recordTelemetry({ disconnectReason: `LocalNetworkLost (${ssid}): ${reason}` });
+      },
+      onCancelTransferRequested: () => {
+        logger.info('Cancel action received from Android notification shade');
+        for (const sid of Array.from(this.sendController.activeTransfers.keys())) {
+          this.sendController.cancelTransfer(sid);
+        }
+        for (const sid of Array.from(this.nearby.outgoing.keys())) {
+          this.nearby.cancelSession(sid);
+        }
+        for (const sid of Array.from(this.nearby.incoming.keys())) {
+          this.nearby.cancelSession(sid);
+        }
+        this._recordTelemetry({ notificationStatus: 'Cleared (notification cancel)' });
+      },
+      onDirectWifiReleaseRequested: ({ upgradeToken }) => {
+        if (upgradeToken && this.receiveController.upgradeTokens.has(String(upgradeToken))) {
+          this.nearby.notifyDirectWifiActivity(true);
+        }
       }
     });
 
@@ -482,6 +562,10 @@ export class LocalShareNode {
             this._pingConnectedPeer(this.connectedPeer).catch((err) => {
               logger.debug('Resume ping failed:', err.message);
             });
+          } else if (this.autoReconnectEnabled && !this.userDisconnected && this.lastConnectedPeer) {
+            this.connectToPeer(this.lastConnectedPeer).catch((err) => {
+              logger.debug('Resume auto-reconnect failed:', err.message);
+            });
           }
           if (this.discovering && this.nearbyEnabled && (!this.nearby.active || this.nearbyError)) {
             this._initNearby().catch((err) => logger.debug('Resume Nearby retry failed:', err.message));
@@ -490,16 +574,64 @@ export class LocalShareNode {
       });
     }
 
-    // Reflect transfer lifecycle in the status notification
+    // Reflect transfer lifecycle in the foreground-service notification and pause discovery.
+    // On terminal states, always stop the foreground service & remove the ongoing notification
+    // so no unclearable notification ever lingers in the status bar.
     this.events.on(EngineEventType.TRANSFER_QUEUED, (transfer) => {
       const label = transfer.direction === 'receive' ? 'Incoming transfer' : 'Sending files';
       this._updateNotification(`LocalShare — ${label}`, transfer.fileName || 'Transfer in progress…');
+      this._recordTelemetry({ notificationStatus: 'Active' });
+      this._enterTransferRadioQuiet();
+      this.refreshNetworkDiagnostics().catch((err) => logger.debug('Telemetry refresh warning:', err.message));
     });
     this.events.on(EngineEventType.TRANSFER_PROGRESS, (progress) => {
       this._updateProgressNotification(progress);
+      if (progress && progress.speed > 0) {
+        this._recordTelemetry({ realtimeBps: progress.speed });
+      }
     });
-    this.events.on(EngineEventType.TRANSFER_COMPLETED, () => {
-      this._updateNotification('LocalShare ready', 'Waiting for nearby devices to connect…');
+    this.events.on(EngineEventType.TRANSFER_COMPLETED, (transfer) => {
+      this._exitTransferRadioQuiet();
+      const hasRemaining = this._hasActiveTransfers();
+      if (!hasRemaining) {
+        try {
+          NativeBridge.showTerminalNotification(
+            'Transfer complete',
+            (transfer && transfer.fileName) ? transfer.fileName : 'Files verified and saved.'
+          );
+        } catch (err) {
+          logger.warn('Failed clearing notification on complete:', err.message);
+        }
+        this._recordTelemetry({ notificationStatus: 'Cleared (completed)' });
+      }
+    });
+    this.events.on(EngineEventType.TRANSFER_FAILED, (err) => {
+      if (err && err.errorMessage) {
+        this._recordTelemetry({ disconnectReason: err.errorMessage });
+      }
+      this._exitTransferRadioQuiet();
+      if (!this._hasActiveTransfers()) {
+        try {
+          NativeBridge.showTerminalNotification(
+            'Transfer stopped',
+            (err && err.errorMessage) ? err.errorMessage : 'Transfer failed.'
+          );
+        } catch (nErr) {
+          logger.warn('Failed clearing notification on failure:', nErr.message);
+        }
+        this._recordTelemetry({ notificationStatus: 'Cleared (failed)' });
+      }
+    });
+    this.events.on(EngineEventType.TRANSFER_CANCELLED, () => {
+      this._exitTransferRadioQuiet();
+      if (!this._hasActiveTransfers()) {
+        try {
+          NativeBridge.clearAllNotifications();
+        } catch (nErr) {
+          logger.warn('Failed clearing notification on cancel:', nErr.message);
+        }
+        this._recordTelemetry({ notificationStatus: 'Cleared (cancelled)' });
+      }
     });
 
     // Start periodic staleness sweep
@@ -507,27 +639,34 @@ export class LocalShareNode {
       this._sweepStalePeers();
     }, 5000);
 
-    // Load identity fingerprint without blocking server startup.
-    try {
-      const cert = await NativeBridge.getEphemeralCert();
-      this.selfDevice.fingerprint = cert.fingerprint || '';
-      this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
-    } catch (err) {
-      logger.warn('Failed retrieving ephemeral cert from native layer:', err.message);
-    }
+    // Load identity fingerprint and request runtime permissions concurrently so
+    // slow AndroidKeyStore RSA keygen never stalls Nearby / discovery startup.
+    const certTask = NativeBridge.getEphemeralCert()
+      .then((cert) => {
+        this.selfDevice.fingerprint = (cert && cert.fingerprint) || '';
+        this.events.emit('SELF_DEVICE_UPDATED', this.selfDevice);
+      })
+      .catch((err) => {
+        logger.warn('Failed retrieving ephemeral cert from native layer:', err.message);
+      });
 
-    // Request permissions once (deduped) after server & listeners are ready.
-    try {
-      await requestDiscoveryPermissions();
-    } catch (err) {
+    const permTask = requestDiscoveryPermissions().catch((err) => {
       logger.warn('Permission request error during startup:', err.message);
-    }
+      return false;
+    });
 
+    await permTask;
     await this._initNearby();
+    // Do not block startup completion notification on slow keygen if still running.
+    void certTask;
 
-    // Post a persistent status notification immediately on launch so the user
-    // is informed before any peer connection or transfer is established.
-    this._updateNotification('LocalShare ready', 'Waiting for nearby devices to connect…');
+    // Clear any orphaned notifications from an earlier crash without pinning a permanent
+    // ongoing notification when idle.
+    try {
+      NativeBridge.clearAllNotifications();
+    } catch (err) {
+      logger.debug('Startup notification cleanup skipped:', err.message);
+    }
 
     logger.info(`LocalShareNode started. Self device: ${this.selfDevice.displayName} (${this.selfDevice.deviceId})`);
   }
@@ -550,9 +689,10 @@ export class LocalShareNode {
       this.nearbyReason = support.reason;
       this.nearbyBluetoothOn = support.bluetoothOn !== false;
       this.nearbyLocationOn = support.locationOn !== false;
+      const locationNeeded = await needsLocationServiceForNearby();
       if (this.nearbySupported && !this.nearbyBluetoothOn) {
         this.nearbyError = 'Turn on Bluetooth to discover nearby phones without Wi-Fi.';
-      } else if (this.nearbySupported && !this.nearbyLocationOn) {
+      } else if (this.nearbySupported && locationNeeded) {
         this.nearbyError = 'Turn on Location to discover nearby phones without Wi-Fi.';
       } else if (this.nearbySupported) {
         this.nearbyError = '';
@@ -563,6 +703,7 @@ export class LocalShareNode {
       this.nearbyError = this.nearbyReason;
       logger.warn('Nearby availability check failed:', err);
     }
+    this._nearbyInitialized = true;
     this.events.emit('NEARBY_STATE_CHANGED', this.getNearbyState());
     // The device list can start discovery before start() finishes; catch up here.
     if (this.discovering) {
@@ -612,6 +753,12 @@ export class LocalShareNode {
 
   async _startNearby() {
     if (!this.nearbySupported || !this.nearbyEnabled) return;
+    // Only touch standalone BLE if we actually started it (avoids needless radio toggle delays).
+    if (NativeBridge.isAvailable() && this._bleStarted) {
+      this._bleStarted = false;
+      await NativeBridge.stopBleScanning().catch((err) => logger.debug('BLE stop scan:', err.message));
+      await NativeBridge.stopBleAdvertising().catch((err) => logger.debug('BLE stop adv:', err.message));
+    }
     try {
       await this.nearby.startDiscovery();
       this.nearbyError = '';
@@ -715,6 +862,15 @@ export class LocalShareNode {
     }
   }
 
+  _hasActiveTransfers() {
+    return (
+      this.sendController.activeTransfers.size > 0 ||
+      this.receiveController.incomingSessions.size > 0 ||
+      this.nearby.outgoing.size > 0 ||
+      this.nearby.incoming.size > 0
+    );
+  }
+
   /**
    * Update the Android foreground-service status notification (no-op off Android).
    * @param {string} title
@@ -729,8 +885,9 @@ export class LocalShareNode {
   }
 
   /**
-   * Reflect a transfer-progress event in the Android foreground-service notification.
-   * @param {object} progress - { direction, fileName, transferredBytes, totalBytes, speed }
+   * Reflect a transfer-progress event in the Android foreground-service notification
+   * and camera-cutout Dynamic Bar overlay.
+   * @param {object} progress - { sessionId, direction, fileName, transferredBytes, totalBytes, speed }
    */
   _updateProgressNotification(progress) {
     try {
@@ -743,17 +900,42 @@ export class LocalShareNode {
       const key = sessionId || fileName || 'default';
       if (!this._lastNotifProgress) this._lastNotifProgress = new Map();
       const prev = this._lastNotifProgress.get(key);
-      if (prev && prev.percent === percent && now - prev.at < 250 && percent < 100) {
+      // Fast update cadence (>=120ms or >=1% delta, always on 0%/100%) so Live Alerts
+      // and the Dynamic Bar match the Activity progress bar without noticeable lag.
+      if (prev && percent > 0 && percent < 100 && now - prev.at < 120 && Math.abs(percent - prev.percent) < 1) {
         return;
       }
       this._lastNotifProgress.set(key, { percent, at: now });
       if (percent >= 100) this._lastNotifProgress.delete(key);
-      const speedText = speed > 0 ? ` • ${formatBytes(speed)}/s` : '';
+      const speedText = speed > 0 ? `${formatBytes(speed)}/s` : '';
+      const remainingBytes = totalBytes > 0 ? Math.max(0, totalBytes - (transferredBytes || 0)) : 0;
+      const etaVal = (totalBytes > 0 && speed > 0 && percent < 100) ? formatEta(remainingBytes, speed) : '';
+      const etaText = etaVal && etaVal !== '--' ? `${etaVal} left` : '';
       const name = fileName || 'file';
+      const detailParts = [];
+      if (totalBytes > 0) {
+        detailParts.push(`${label} • ${formatBytes(transferredBytes || 0)} of ${formatBytes(totalBytes)}`);
+      } else {
+        detailParts.push(label);
+      }
+      const speedSuffix = speedText ? ` • ${speedText}` : '';
+      const etaSuffix = etaText ? ` • ${etaText}` : '';
       const content = percent >= 0
-        ? `${label} ${name} — ${percent}%${speedText}`
-        : `${label} ${name}${speedText}`;
-      NativeBridge.updateForegroundProgress(`LocalShare — ${label}`, content, percent);
+        ? `${name} — ${percent}%${speedSuffix}${etaSuffix}`
+        : `${name}${speedSuffix}`;
+      if (typeof NativeBridge.updateForegroundProgressRich === 'function' && NativeBridge.isAvailable()) {
+        NativeBridge.updateForegroundProgressRich(
+          `LocalShare — ${label}`,
+          content,
+          percent,
+          name,
+          detailParts.join(' '),
+          speedText,
+          etaText
+        );
+      } else {
+        NativeBridge.updateForegroundProgress(`LocalShare — ${label}`, content, percent);
+      }
     } catch (err) {
       logger.warn('Failed updating foreground progress:', err.message);
     }
@@ -773,6 +955,10 @@ export class LocalShareNode {
     if (this.subnetScanIntervalId) {
       clearInterval(this.subnetScanIntervalId);
       this.subnetScanIntervalId = null;
+    }
+    if (this._delayedSubnetTimer) {
+      clearTimeout(this._delayedSubnetTimer);
+      this._delayedSubnetTimer = null;
     }
     if (this.pingIntervalId) {
       clearInterval(this.pingIntervalId);
@@ -869,7 +1055,7 @@ export class LocalShareNode {
       logger.warn('Permission request error during discovery start:', err.message);
     }
 
-    // Run mDNS, Nearby, and active subnet probe concurrently for fast peer discovery.
+    // Run mDNS+UDP, BLE, Nearby, and active multi-interface subnet probe concurrently.
     const mdnsTask = (async () => {
       try {
         if (this.serverStarted) {
@@ -891,26 +1077,68 @@ export class LocalShareNode {
     })();
 
     const nearbyTask = this._startNearby();
-    const subnetTask = this.scanSubnet().catch((err) => {
-      logger.warn('Initial subnet scan warning:', err.message);
-    });
 
-    await Promise.allSettled([mdnsTask, nearbyTask]);
-    void subnetTask;
+    // Avoid fighting Google Nearby Connections for the BLE radio: only run standalone
+    // BLE beacon advertising/scanning AFTER _initNearby() confirms Nearby is unavailable/off.
+    const bleTask = (async () => {
+      if (!NativeBridge.isAvailable()) return;
+      if (!this._nearbyInitialized) return;
+      if (this.nearbySupported && this.nearbyEnabled) {
+        if (this._bleStarted) {
+          this._bleStarted = false;
+          await NativeBridge.stopBleScanning().catch((err) => logger.debug('BLE stop scan:', err.message));
+          await NativeBridge.stopBleAdvertising().catch((err) => logger.debug('BLE stop adv:', err.message));
+        }
+        return;
+      }
+      try {
+        // Legacy BLE service data stays <= 10 bytes (total packet <= 28 bytes < 31B limit).
+        const compactId = String(this.selfDevice.deviceId || '').slice(-10);
+        await NativeBridge.startBleAdvertising(kBleServiceUuid, compactId);
+        this._bleStarted = true;
+      } catch (err) {
+        logger.debug('BLE advertising unavailable:', err.message);
+      }
+      try {
+        await NativeBridge.startBleScanning(kBleServiceUuid);
+        this._bleStarted = true;
+      } catch (err) {
+        logger.debug('BLE scanning unavailable:', err.message);
+      }
+    })();
 
-    // Start periodic background subnet scan every 30 seconds (parallel probes finish in ~6s)
+    // Fast path: probe the last connected peer immediately, then defer the full .1-.254
+    // subnet sweep by 1.5s so it never floods the JS thread or Wi-Fi radio during initial discovery.
+    if (this.lastConnectedPeer && this.lastConnectedPeer.address) {
+      this._probeSingleHost(this.lastConnectedPeer.address).catch((err) => {
+        logger.debug('Fast last-peer probe failed:', err.message);
+      });
+    }
+    if (this._delayedSubnetTimer) {
+      clearTimeout(this._delayedSubnetTimer);
+    }
+    this._delayedSubnetTimer = setTimeout(() => {
+      this._delayedSubnetTimer = null;
+      if (this.discovering && !this.discoveryPausedForTransfer) {
+        this.scanSubnet().catch((err) => {
+          logger.warn('Delayed subnet scan warning:', err.message);
+        });
+      }
+    }, 1500);
+
+    await Promise.allSettled([mdnsTask, bleTask, nearbyTask]);
+
+    // Start periodic background subnet scan every 30 seconds (paused during transfers)
     if (!this.subnetScanIntervalId) {
       this.subnetScanIntervalId = setInterval(() => {
         const isForeground = !AppState || !AppState.currentState || AppState.currentState === 'active';
-        if (this.discovering && isForeground && !this.connectedPeer) {
+        if (this.discovering && !this.discoveryPausedForTransfer && isForeground && !this.connectedPeer) {
           this.scanSubnet().catch((err) => {
             logger.debug('Periodic subnet scan error:', err.message);
           });
         }
       }, 30000);
     }
-
-    this._updateNotification('LocalShare — scanning', 'Looking for nearby devices on your Wi-Fi…');
 
     this.events.emit(EngineEventType.ENGINE_STATE_CHANGED, { discovering: true });
     logger.info('Discovery started.');
@@ -926,10 +1154,17 @@ export class LocalShareNode {
       clearInterval(this.subnetScanIntervalId);
       this.subnetScanIntervalId = null;
     }
+    if (this._delayedSubnetTimer) {
+      clearTimeout(this._delayedSubnetTimer);
+      this._delayedSubnetTimer = null;
+    }
 
     try {
+      await NativeBridge.stopBleScanning();
+      await NativeBridge.stopBleAdvertising();
       await NativeBridge.stopMdnsDiscovery();
       await NativeBridge.unregisterMdns();
+      await NativeBridge.p2pPausePeerDiscovery();
     } catch (err) {
       logger.warn('Native discovery teardown error:', err.message);
     }
@@ -940,8 +1175,136 @@ export class LocalShareNode {
       logger.warn('Nearby discovery teardown error:', err.message);
     }
 
+    this.discoveryPausedForTransfer = false;
+    this.activeRadioQuietRefs = 0;
     this.events.emit(EngineEventType.ENGINE_STATE_CHANGED, { discovering: false });
     logger.info('Discovery stopped.');
+  }
+
+  /**
+   * Radio Coexistence Management: stop BLE scan, BLE advertise, Wi-Fi P2P discovery,
+   * mDNS, and UDP beacons while any file transfer is active.
+   */
+  _enterTransferRadioQuiet() {
+    this.activeRadioQuietRefs += 1;
+    if (this.activeRadioQuietRefs > 1 || this.discoveryPausedForTransfer) return;
+    this.discoveryPausedForTransfer = true;
+    if (!NativeBridge.isAvailable()) return;
+    Promise.allSettled([
+      NativeBridge.stopBleScanning(),
+      NativeBridge.stopBleAdvertising(),
+      NativeBridge.pauseMdnsDiscovery(),
+      NativeBridge.p2pPausePeerDiscovery(),
+      NativeBridge.nearbySetTransferOrUpgradeActive(true)
+    ]).then(() => {
+      logger.info('Paused BLE/mDNS/UDP/P2P/Nearby discovery for active transfer');
+    }).catch((err) => {
+      logger.debug('Pause discovery warning:', err.message);
+    });
+  }
+
+  _exitTransferRadioQuiet() {
+    if (this.activeRadioQuietRefs > 0) {
+      this.activeRadioQuietRefs -= 1;
+    }
+    if (this.activeRadioQuietRefs > 0 || !this.discoveryPausedForTransfer) return;
+    this.discoveryPausedForTransfer = false;
+    if (!this.discovering || !NativeBridge.isAvailable()) return;
+    const tasks = [
+      NativeBridge.resumeMdnsDiscovery(),
+      NativeBridge.p2pResumePeerDiscovery()
+    ];
+    if (this.nearbySupported && this.nearbyEnabled) {
+      tasks.push(NativeBridge.nearbySetTransferOrUpgradeActive(false));
+      if (!this.nearby.active) {
+        tasks.push(this._startNearby());
+      }
+    } else {
+      const compactId = String(this.selfDevice.deviceId || '').slice(-10);
+      tasks.push(NativeBridge.startBleAdvertising(kBleServiceUuid, compactId));
+      tasks.push(NativeBridge.startBleScanning(kBleServiceUuid));
+    }
+    Promise.allSettled(tasks).then(() => {
+      logger.info('Resumed discovery after transfer');
+    }).catch((err) => {
+      logger.debug('Resume discovery warning:', err.message);
+    });
+  }
+
+  _recordTelemetry(patch = {}) {
+    this.transferTelemetry = {
+      ...this.transferTelemetry,
+      ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined && v !== null)),
+      updatedAt: Date.now()
+    };
+    this.events.emit('TRANSFER_TELEMETRY_UPDATED', this.transferTelemetry);
+  }
+
+  getTransferTelemetry() {
+    return { ...this.transferTelemetry };
+  }
+
+  async refreshNetworkDiagnostics() {
+    if (!NativeBridge.isAvailable() || typeof NativeBridge.getNetworkDiagnostics !== 'function') {
+      return this.transferTelemetry;
+    }
+    try {
+      const diag = await NativeBridge.getNetworkDiagnostics();
+      if (diag) {
+        this._recordTelemetry({
+          transportLabel: diag.transportLabel || this.transferTelemetry.transportLabel,
+          band: diag.band || this.transferTelemetry.band,
+          frequencyMhz: typeof diag.frequencyMhz === 'number' ? diag.frequencyMhz : -1,
+          linkSpeedMbps: typeof diag.linkSpeedMbps === 'number' ? diag.linkSpeedMbps : -1,
+          boundInterface: diag.boundInterface || this.transferTelemetry.boundInterface
+        });
+      }
+    } catch (err) {
+      logger.debug('Network diagnostics fetch failed:', err.message);
+    }
+    return this.transferTelemetry;
+  }
+
+  /**
+   * Unicast bidirectional echo: whenever A discovers B, A sends a direct HELLO/ANNOUNCE
+   * packet (both UDP and HTTP /v1/peer/announce) back to B, guaranteeing mutual visibility.
+   */
+  _sendUnicastEchoToPeer(peer) {
+    if (!peer || !peer.address || !this.serverStarted) return;
+    if (peer.platform === 'localsend' || peer.platform === 'localsend-https') return;
+    const now = Date.now();
+    const key = peer.address;
+    const lastAt = this._lastEchoAt.get(key) || 0;
+    if (now - lastAt < 15000) return;
+    this._lastEchoAt.set(key, now);
+
+    const payload = {
+      deviceId: this.selfDevice.deviceId,
+      displayName: this.selfDevice.displayName,
+      address: this.selfDevice.address,
+      port: this.selfDevice.port,
+      securePort: this.selfDevice.securePort || 0,
+      fingerprint: this.selfDevice.fingerprint,
+      platform: this.selfDevice.platform,
+      isEcho: true
+    };
+    const payloadJson = JSON.stringify(payload);
+
+    if (NativeBridge.isAvailable() && typeof NativeBridge.sendUdpEcho === 'function') {
+      NativeBridge.sendUdpEcho(peer.address, payloadJson).catch((err) => {
+        logger.debug('UDP echo failed:', err.message);
+      });
+    }
+
+    if (typeof fetch === 'function') {
+      fetch(`http://${peer.address}:${peer.port || kDefaultPort}/v1/peer/announce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson
+      }).catch((err) => {
+        logger.debug('HTTP echo announce failed:', err.message);
+      });
+    }
   }
 
   /**
@@ -952,46 +1315,77 @@ export class LocalShareNode {
     this.isScanningSubnet = true;
 
     try {
-      let localIp = this.selfDevice.address;
+      const localIps = new Set();
+      let primaryIp = this.selfDevice.address;
       try {
         const detectedIp = await getWifiIpAddress();
         if (detectedIp) {
-          localIp = detectedIp;
+          primaryIp = detectedIp;
           this.detectedLocalIp = detectedIp;
-          this.selfDevice.address = localIp;
+          this.selfDevice.address = detectedIp;
+          localIps.add(detectedIp);
           this._purgeSelfPeers();
         }
       } catch (err) {
         logger.debug('Subnet scan IP detection error:', err.message);
       }
 
-      if (!localIp || localIp === '127.0.0.1' || !localIp.includes('.')) {
+      if (NativeBridge.isAvailable() && typeof NativeBridge.getActiveIpv4Addresses === 'function') {
+        try {
+          const ifaces = await NativeBridge.getActiveIpv4Addresses();
+          if (Array.isArray(ifaces)) {
+            for (const entry of ifaces) {
+              if (entry && typeof entry.address === 'string' && entry.address.includes('.')) {
+                localIps.add(entry.address);
+              }
+            }
+          }
+        } catch (err) {
+          logger.debug('Active interface enumeration failed:', err.message);
+        }
+      }
+
+      if (localIps.size === 0 && primaryIp && primaryIp !== '127.0.0.1' && primaryIp.includes('.')) {
+        localIps.add(primaryIp);
+      }
+      if (localIps.size === 0) {
         return;
       }
 
-      const parts = localIp.split('.');
-      if (parts.length !== 4) return;
-      const prefix = `${parts[0]}.${parts[1]}.${parts[2]}.`;
+      const prefixes = new Set();
+      for (const ip of localIps) {
+        const parts = ip.split('.');
+        if (parts.length === 4 && ip !== '127.0.0.1') {
+          prefixes.add(`${parts[0]}.${parts[1]}.${parts[2]}.`);
+        }
+      }
+      if (prefixes.size === 0) return;
 
       // Probe the last-connected device first for near-instant reconnection.
-      if (this.lastConnectedPeer && this.lastConnectedPeer.address && this.lastConnectedPeer.address !== localIp) {
+      if (this.lastConnectedPeer && this.lastConnectedPeer.address && !localIps.has(this.lastConnectedPeer.address)) {
         await this._probeSingleHost(this.lastConnectedPeer.address);
       }
 
       const ips = [];
-      for (let i = 1; i <= 254; i++) {
-        const ip = `${prefix}${i}`;
-        if (ip !== localIp && (!this.lastConnectedPeer || ip !== this.lastConnectedPeer.address)) {
-          ips.push(ip);
+      for (const prefix of prefixes) {
+        for (let i = 1; i <= 254; i++) {
+          const ip = `${prefix}${i}`;
+          if (!localIps.has(ip) && (!this.lastConnectedPeer || ip !== this.lastConnectedPeer.address)) {
+            ips.push(ip);
+          }
         }
       }
 
-      // Concurrently probe in batches of 40 for fast discovery (~2s full sweep).
-      const batchSize = 40;
+      // Concurrently probe in batches of 16 with yield between batches so UI stays smooth.
+      const batchSize = 16;
       for (let i = 0; i < ips.length; i += batchSize) {
-        if (!this.discovering) break;
+        const isBackgrounded = AppState && AppState.currentState && AppState.currentState !== 'active';
+        if (!this.discovering || this.discoveryPausedForTransfer || isBackgrounded) break;
         const batch = ips.slice(i, i + batchSize);
         await Promise.all(batch.map((ip) => this._probeSingleHost(ip)));
+        if (i + batchSize < ips.length) {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
       }
     } catch (err) {
       logger.warn('Subnet scan error:', err.message);
@@ -1002,14 +1396,14 @@ export class LocalShareNode {
 
   async _probeSingleHost(ip) {
     const probeLocalShare = async () => {
-      for (const candidatePort of [kDefaultPort, 53328]) {
+      const tryPort = async (candidatePort) => {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 350);
+        const timeoutId = setTimeout(() => controller.abort(), 450);
         try {
           const res = await fetch(`http://${ip}:${candidatePort}/v1/info`, {
             signal: controller.signal
           });
-          if (!res.ok) continue;
+          if (!res.ok) return { found: false, timedOut: false };
           const data = await res.json();
           if (data && (data.deviceId || data.fingerprint)) {
             this._handlePeerSighting({
@@ -1023,20 +1417,27 @@ export class LocalShareNode {
               useTls: data.useTls === true,
               discoveryChannel: 'subnet'
             });
-            return true;
+            return { found: true, timedOut: false };
           }
+          return { found: false, timedOut: false };
         } catch (err) {
+          const timedOut = Boolean(err && err.name === 'AbortError');
           logger.debug(`Probe of ${ip}:${candidatePort} failed:`, err);
+          return { found: false, timedOut };
         } finally {
           clearTimeout(timeoutId);
         }
-      }
-      return false;
+      };
+
+      const primary = await tryPort(kDefaultPort);
+      if (primary.found || primary.timedOut) return primary.found;
+      const fallback = await tryPort(53328);
+      return fallback.found;
     };
 
     const probeLocalSend = async () => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 350);
+      const timeoutId = setTimeout(() => controller.abort(), 700);
       try {
         const res = await fetch(`http://${ip}:53317/api/localsend/v2/info`, {
           signal: controller.signal
@@ -1090,13 +1491,19 @@ export class LocalShareNode {
     }
 
     // BLE beacons advertise a Bluetooth MAC address, not an IP. Refresh an existing
-    // peer's timestamp when matched, and never create a duplicate/unroutable card.
+    // peer's timestamp when matched, or trigger a quick subnet scan to resolve its IP.
     if (rawPeer.discoveryChannel === 'ble' || rawPeer.platform === 'ble') {
+      const compactIncoming = String(rawPeer.deviceId || '');
+      let matched = false;
       for (const [id, peer] of this.peerMap.entries()) {
-        if (id === rawPeer.deviceId || id.slice(0, 20) === rawPeer.deviceId) {
+        if (id === compactIncoming || id.slice(-10) === compactIncoming || id.slice(0, 20) === compactIncoming) {
           peer.lastSeen = Date.now();
-          return;
+          matched = true;
+          break;
         }
+      }
+      if (!matched && this.discovering && !this.discoveryPausedForTransfer && !this.isScanningSubnet) {
+        this.scanSubnet().catch((err) => logger.debug('BLE-triggered subnet scan error:', err.message));
       }
       return;
     }
@@ -1191,11 +1598,34 @@ export class LocalShareNode {
         this.events.emit(EngineEventType.PEER_UPDATED, updated);
       }
     } else {
+      if (updated.discoveryChannel) {
+        this._lastDiscoveryMethod = updated.discoveryChannel;
+        this._recordTelemetry({ discoveryMethod: updated.discoveryChannel });
+      }
       this.events.emit(EngineEventType.PEER_FOUND, updated);
     }
 
+    // Bidirectional self-healing unicast echo: force mutual visibility even if
+    // multicast/broadcast failed in one direction.
+    if (
+      updated.transport !== 'nearby' &&
+      updated.discoveryChannel !== 'echo' &&
+      updated.discoveryChannel !== 'udp_echo' &&
+      updated.address &&
+      updated.address !== '0.0.0.0'
+    ) {
+      this._sendUnicastEchoToPeer(updated);
+    }
+
     // The live link (clipboard, remote files) needs HTTP, so only LAN peers auto-reconnect.
-    if (this.autoReconnectEnabled && !this.connectedPeer && !this._reconnecting && this.lastConnectedPeer && updated.transport !== 'nearby') {
+    if (
+      this.autoReconnectEnabled &&
+      !this.userDisconnected &&
+      !this.connectedPeer &&
+      !this._reconnecting &&
+      this.lastConnectedPeer &&
+      updated.transport !== 'nearby'
+    ) {
       const now = Date.now();
       const match = (this.lastConnectedPeer.deviceId && this.lastConnectedPeer.deviceId === updated.deviceId) ||
                     (this.lastConnectedPeer.fingerprint && this.lastConnectedPeer.fingerprint === updated.fingerprint);
@@ -1391,7 +1821,9 @@ export class LocalShareNode {
         port: data.device.port || peer.port
       }
       : peer;
-    setPeerAccessToken(resolvedPeer, typeof data.accessToken === 'string' ? data.accessToken : '');
+    const token = typeof data.accessToken === 'string' ? data.accessToken : '';
+    setPeerAccessToken(resolvedPeer, token);
+    this.userDisconnected = false;
     this.connectedPeer = resolvedPeer;
     this.refreshPeerLastSeen(resolvedPeer.deviceId);
     this.lastConnectedPeer = {
@@ -1406,6 +1838,9 @@ export class LocalShareNode {
     } catch (err) {
       logger.warn('Failed to save last connected peer:', err);
     }
+    if (NativeBridge.isAvailable()) {
+      NativeBridge.saveBgPeer(resolvedPeer, token, this.liveClipboardEnabled);
+    }
     if (data.currentClipboard) {
       try {
         await NativeBridge.setClipboardText(data.currentClipboard);
@@ -1417,6 +1852,7 @@ export class LocalShareNode {
     this._startLiveHeartbeat(resolvedPeer);
     if (NativeBridge.isAvailable()) {
       NativeBridge.startClipboardMonitoring();
+      NativeBridge.startKeepAlive(resolvedPeer.displayName || resolvedPeer.address || 'PC');
     }
     this.fetchPeerTelemetry(resolvedPeer).catch((err) => logger.warn('Telemetry fetch failed:', err));
     this.events.emit('LIVE_STATUS_CHANGED', { connected: true, peer: resolvedPeer });
@@ -1427,16 +1863,8 @@ export class LocalShareNode {
    * Tear down the live link.
    */
   async disconnectLive() {
-    if (this.connectedPeer) {
-      try {
-        await fetch(`http://${this.connectedPeer.address}:${this.connectedPeer.port}/v1/live/disconnect`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(this.connectedPeer) }
-        });
-      } catch (err) {
-        logger.warn('Failed to notify peer of live disconnect:', err);
-      }
-    }
+    this.userDisconnected = true;
+    const peerToNotify = this.connectedPeer;
     this.connectedPeer = null;
     if (this.pingIntervalId) {
       clearInterval(this.pingIntervalId);
@@ -1444,9 +1872,28 @@ export class LocalShareNode {
     }
     if (NativeBridge.isAvailable()) {
       NativeBridge.stopClipboardMonitoring();
+      NativeBridge.stopKeepAlive();
+      if (peerToNotify && peerToNotify.deviceId) {
+        NativeBridge.removeBgPeer(peerToNotify.deviceId);
+      }
     }
     this.pcBootstrap.handleLiveDisconnected();
     this.events.emit('LIVE_STATUS_CHANGED', { connected: false, peer: null });
+    if (peerToNotify) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+      try {
+        await fetch(`http://${peerToNotify.address}:${peerToNotify.port}/v1/live/disconnect`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...peerAuthHeaders(peerToNotify) },
+          signal: controller ? controller.signal : undefined
+        });
+      } catch (err) {
+        logger.warn('Failed to notify peer of live disconnect:', err);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+    }
   }
 
   async _pingConnectedPeer(peer) {
@@ -1461,6 +1908,21 @@ export class LocalShareNode {
       if (timeoutId) clearTimeout(timeoutId);
       if (res.ok) {
         this.refreshPeerLastSeen(peer.deviceId);
+        // If PC timed out while mobile was in another app, seamlessly restore its live session
+        // without forcing a manual disconnect/reconnect.
+        try {
+          const data = await res.json();
+          if (data && data.connected === false && !this.userDisconnected && !this._resyncingLive) {
+            this._resyncingLive = true;
+            this.connectToPeer(peer)
+              .catch((err) => logger.debug('Background live resync failed:', err.message))
+              .finally(() => {
+                this._resyncingLive = false;
+              });
+          }
+        } catch (err) {
+          logger.debug('Live ping JSON parse ignored:', err.message);
+        }
         return true;
       }
       if (res.status === 401 || res.status === 403) {
@@ -1481,17 +1943,22 @@ export class LocalShareNode {
     this.pingIntervalId = setInterval(() => {
       const livePeer = this.connectedPeer || peer;
       if (!this.connectedPeer) return;
+      // Pause disconnect counting when another app is open: Android freezes background JS timers
+      // and suspends fetch(), which previously dropped the live link after ~12s in another app.
+      const isBackgrounded = Boolean(AppState && AppState.currentState && AppState.currentState !== 'active');
+      if (isBackgrounded) {
+        missed = 0;
+        return;
+      }
       // Never tear down the live link or hotspot while a transfer is actively running.
-      const hasActiveTransfer =
-        this.sendController.activeTransfers.size > 0 ||
-        this.receiveController.incomingSessions.size > 0;
+      const hasActiveTransfer = this._hasActiveTransfers();
       this._pingConnectedPeer(livePeer)
         .then((ok) => {
           if (ok) {
             missed = 0;
           } else if (!hasActiveTransfer) {
             missed += 1;
-            if (missed >= 3 && this.connectedPeer) {
+            if (missed >= 6 && this.connectedPeer) {
               missed = 0;
               this.disconnectLive();
             }
@@ -1500,7 +1967,7 @@ export class LocalShareNode {
         .catch((err) => {
           logger.debug('Heartbeat check error:', err.message);
         });
-    }, 10000);
+    }, 4000);
   }
 
   async pushClipboard(text) {
@@ -1522,6 +1989,11 @@ export class LocalShareNode {
 
   toggleLiveClipboard() {
     this.liveClipboardEnabled = !this.liveClipboardEnabled;
+    if (NativeBridge.isAvailable()) {
+      NativeBridge.setBgClipboardSyncEnabled(this.liveClipboardEnabled).catch((err) => {
+        logger.debug('setBgClipboardSyncEnabled warning:', err.message);
+      });
+    }
     this.events.emit('LIVE_STATUS_CHANGED', {
       connected: Boolean(this.connectedPeer),
       peer: this.connectedPeer,

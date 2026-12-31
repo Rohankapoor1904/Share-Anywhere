@@ -43,7 +43,7 @@ function getPlatformMeta(platform) {
  * @param {() => void} [props.onConnect] - Establishes or drops the live connection.
  * @param {'single' | 'first' | 'middle' | 'last'} [props.position='single'] - Place in the group.
  */
-export default function PeerCard({
+function PeerCard({
   peer,
   isTrusted,
   isLiveConnected,
@@ -160,6 +160,8 @@ export default function PeerCard({
     </TouchableOpacity>
   );
 }
+
+export default React.memo(PeerCard);
 
 const styles = StyleSheet.create({
   row: {

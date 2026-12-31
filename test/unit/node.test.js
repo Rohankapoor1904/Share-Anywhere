@@ -159,5 +159,36 @@ describe('LocalShareNode Facade Unit Tests (§8, §10, §12.1)', () => {
     expect(latest).toEqual(expect.objectContaining({ autoAcceptAll: true }));
     expect(node.pairing.settings.autoAcceptAll).toBe(true);
   });
+
+  test('disconnectLive sets userDisconnected and suppresses auto-reconnect on subsequent sightings', async () => {
+    let notified = false;
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/v1/live/disconnect') notified = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"disconnected":true}');
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    try {
+      let reconnectAttempts = 0;
+      const peer = { deviceId: 'pc-disc-1', displayName: 'Desk PC', address: '127.0.0.1', port, platform: 'desktop' };
+      node.connectedPeer = peer;
+      node.lastConnectedPeer = peer;
+      node.autoReconnectEnabled = true;
+      node.connectToPeer = async () => { reconnectAttempts += 1; return {}; };
+
+      await node.disconnectLive();
+      expect(notified).toBe(true);
+      expect(node.connectedPeer).toBeNull();
+      expect(node.userDisconnected).toBe(true);
+
+      // Simulate sighting from a non-loopback address matching the disconnected peer id
+      node._handlePeerSighting({ ...peer, address: '192.168.1.99', discoveryChannel: 'subnet' });
+      await Promise.resolve();
+      expect(reconnectAttempts).toBe(0);
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });
 

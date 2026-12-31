@@ -28,6 +28,19 @@ class PinModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMod
     }
 
     @ReactMethod
+    fun generateRandomToken(byteCount: Int, promise: Promise) {
+        try {
+            val safeLen = byteCount.coerceIn(8, 64)
+            val bytes = ByteArray(safeLen)
+            secureRandom.nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            promise.resolve(hex)
+        } catch (e: Exception) {
+            promise.reject("ERR_TOKEN_GEN_FAILED", e.localizedMessage, e)
+        }
+    }
+
+    @ReactMethod
     fun constantTimeCompare(a: String, b: String, promise: Promise) {
         try {
             val bytesA = a.toByteArray(Charsets.UTF_8)

@@ -8,6 +8,9 @@
         <item name="android:windowTranslucentNavigation">false</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:statusBarColor">#0e0e10</item>
+        <item name="android:navigationBarColor">#0e0e10</item>
+        <!-- API 35 opt-out alongside WindowInsetsCompat padding in MainActivity for API 36/37 -->
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
 </resources>
 

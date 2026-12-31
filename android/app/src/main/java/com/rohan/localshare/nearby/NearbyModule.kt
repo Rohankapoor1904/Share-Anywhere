@@ -1,7 +1,9 @@
 package com.rohan.localshare.nearby
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -38,6 +40,7 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.rohan.localshare.service.TransferForegroundService
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -85,55 +88,211 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     /** payloadId -> [lastEmitMillis, lastEmitBytes] for 150 ms throttled progress + speed. */
     private val progressClock = ConcurrentHashMap<Long, LongArray>()
 
-    private val wifiLockHolders: MutableSet<Long> = ConcurrentHashMap.newKeySet<Long>()
-    private val wifiLockSync = Any()
-    private val wifiLock: WifiManager.WifiLock? by lazy {
-        try {
-            val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    /** Endpoints currently establishing a connection (requestConnection/onConnectionInitiated). */
+    private val pendingConnections: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+
+    /** Endpoints with an active Nearby connection (onConnectionResult SUCCESS -> onDisconnected). */
+    private val connectedEndpoints: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+
+    /** True while JS/native is performing a custom Hotspot / Wi-Fi Direct upgrade handover. */
+    @Volatile private var customWifiUpgradeActive = false
+
+    @Volatile private var wasAdvertising = false
+    @Volatile private var wasDiscovering = false
+    @Volatile private var lastEndpointInfo: String = ""
+    @Volatile private var radioPausedForTransfer = false
+    @Volatile private var discoveryStartedAtMs = 0L
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val stalePendingRunnable = Runnable {
+        if (pendingConnections.isNotEmpty()) {
+            Log.w(TAG, "Clearing ${pendingConnections.size} stale pending Nearby connection(s) so discovery can resume")
+            pendingConnections.clear()
+            if (!customWifiUpgradeActive && !radioPausedForTransfer && wifiLockHolders.isEmpty() &&
+                connectedEndpoints.isEmpty() && (wasAdvertising || wasDiscovering)
+            ) {
+                resumeRadioAfterTransfer()
+                scheduleWatchdog()
             }
-            wm?.createWifiLock(mode, "LocalShare:NearbyTransferLock")?.apply {
-                setReferenceCounted(false)
+        }
+    }
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            val busy = radioPausedForTransfer ||
+                customWifiUpgradeActive ||
+                wifiLockHolders.isNotEmpty() ||
+                connectedEndpoints.isNotEmpty() ||
+                pendingConnections.isNotEmpty()
+            if (!busy && (wasAdvertising || wasDiscovering)) {
+                Log.d(TAG, "Nearby discovery watchdog refreshing adv=$wasAdvertising disc=$wasDiscovering")
+                resumeRadioAfterTransfer()
             }
-        } catch (_: Exception) {
-            null
+            if (!busy && (wasAdvertising || wasDiscovering)) {
+                mainHandler.postDelayed(this, DISCOVERY_WATCHDOG_MS)
+            }
         }
     }
 
+    private fun scheduleWatchdog() {
+        mainHandler.removeCallbacks(watchdogRunnable)
+        val busy = radioPausedForTransfer ||
+            customWifiUpgradeActive ||
+            wifiLockHolders.isNotEmpty() ||
+            connectedEndpoints.isNotEmpty() ||
+            pendingConnections.isNotEmpty()
+        if (!busy && (wasAdvertising || wasDiscovering)) {
+            mainHandler.postDelayed(watchdogRunnable, DISCOVERY_WATCHDOG_MS)
+        }
+    }
+
+    private fun pauseRadioInternal(reason: String) {
+        mainHandler.removeCallbacks(watchdogRunnable)
+        try {
+            client.stopAdvertising()
+            client.stopDiscovery()
+            Log.i(TAG, "Paused Nearby advertising/discovery ($reason)")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not pause Nearby discovery ($reason): ${e.message}")
+        }
+    }
+
+    private val wifiLockHolders: MutableSet<Long> = ConcurrentHashMap.newKeySet<Long>()
+    private val wifiLockSync = Any()
+
     private fun acquireWifiLock(payloadId: Long) {
+        var pauseRadio = false
         synchronized(wifiLockSync) {
             val wasEmpty = wifiLockHolders.isEmpty()
             wifiLockHolders.add(payloadId)
             if (wasEmpty) {
-                try {
-                    wifiLock?.let { if (!it.isHeld) it.acquire() }
-                } catch (_: Exception) {}
+                TransferForegroundService.acquireTransferLocks(reactApplicationContext)
+                if (!radioPausedForTransfer && (wasAdvertising || wasDiscovering)) {
+                    radioPausedForTransfer = true
+                    pauseRadio = true
+                }
             }
+        }
+        if (pauseRadio) {
+            pauseRadioInternal("transfer_lock_acquired")
         }
     }
 
     private fun releaseWifiLock(payloadId: Long) {
+        var resumeRadio = false
         synchronized(wifiLockSync) {
             if (!wifiLockHolders.remove(payloadId)) return
             if (wifiLockHolders.isEmpty()) {
-                try {
-                    wifiLock?.let { if (it.isHeld) it.release() }
-                } catch (_: Exception) {}
+                TransferForegroundService.releaseTransferLocks()
+                if (radioPausedForTransfer) {
+                    radioPausedForTransfer = false
+                    resumeRadio = (wasAdvertising || wasDiscovering) &&
+                        !customWifiUpgradeActive &&
+                        connectedEndpoints.isEmpty() &&
+                        pendingConnections.isEmpty()
+                }
             }
+        }
+        if (resumeRadio) {
+            resumeRadioAfterTransfer()
+            scheduleWatchdog()
         }
     }
 
     private fun releaseAllWifiLocks() {
+        var hadHolders = false
         synchronized(wifiLockSync) {
+            hadHolders = wifiLockHolders.isNotEmpty()
             wifiLockHolders.clear()
-            try {
-                wifiLock?.let { if (it.isHeld) it.release() }
-            } catch (_: Exception) {}
+            radioPausedForTransfer = false
         }
+        if (hadHolders) {
+            TransferForegroundService.releaseTransferLocks()
+        }
+    }
+
+    private fun resumeRadioAfterTransfer() {
+        if (customWifiUpgradeActive || radioPausedForTransfer || wifiLockHolders.isNotEmpty() ||
+            connectedEndpoints.isNotEmpty() || pendingConnections.isNotEmpty()
+        ) {
+            Log.d(TAG, "Skipping Nearby radio resume while busy (upgrade=$customWifiUpgradeActive conn=${connectedEndpoints.size} pending=${pendingConnections.size})")
+            return
+        }
+        if (wasAdvertising && lastEndpointInfo.isNotEmpty()) {
+            val opts = AdvertisingOptions.Builder()
+                .setStrategy(STRATEGY)
+                .setLowPower(false)
+                .setDisruptiveUpgrade(true)
+                .build()
+            client.startAdvertising(lastEndpointInfo.toByteArray(Charsets.UTF_8), SERVICE_ID, lifecycleCallback, opts)
+                .addOnFailureListener { e ->
+                    if (statusOf(e) != ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING) {
+                        Log.w(TAG, "Failed resuming Nearby advertising: ${e.message}")
+                    }
+                }
+        }
+        if (wasDiscovering) {
+            val opts = DiscoveryOptions.Builder()
+                .setStrategy(STRATEGY)
+                .setLowPower(false)
+                .build()
+            client.startDiscovery(SERVICE_ID, discoveryCallback, opts)
+                .addOnFailureListener { e ->
+                    if (statusOf(e) != ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING) {
+                        Log.w(TAG, "Failed resuming Nearby discovery: ${e.message}")
+                    }
+                }
+        }
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        reactApplicationContext.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasBluetoothPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hasPermission(Manifest.permission.BLUETOOTH_SCAN) &&
+                hasPermission(Manifest.permission.BLUETOOTH_ADVERTISE) &&
+                hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            true
+        }
+    }
+
+    private fun hasNearbyWifiPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            hasPermission(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            true
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            true
+        } else {
+            hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
+                hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+
+    @ReactMethod
+    fun setTransferOrUpgradeActive(active: Boolean, promise: Promise) {
+        customWifiUpgradeActive = active
+        if (active) {
+            pauseRadioInternal("custom_transfer_or_upgrade_active")
+        } else {
+            // Clear any stale pending entries left behind by a cancelled/dropped handover.
+            if (wifiLockHolders.isEmpty()) {
+                pendingConnections.clear()
+                mainHandler.removeCallbacks(stalePendingRunnable)
+            }
+            if ((wasAdvertising || wasDiscovering) &&
+                !radioPausedForTransfer &&
+                wifiLockHolders.isEmpty() &&
+                connectedEndpoints.isEmpty()
+            ) {
+                resumeRadioAfterTransfer()
+                scheduleWatchdog()
+            }
+        }
+        promise.resolve(true)
     }
 
     override fun getName(): String = "NearbyModule"
@@ -152,18 +311,23 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
             val btManager = reactApplicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
             val bluetoothOn = try {
                 btManager?.adapter?.isEnabled == true
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "Bluetooth enabled check failed: ${e.message}")
                 false
             }
             val locManager = reactApplicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             val locationOn = try {
                 locManager != null && LocationManagerCompat.isLocationEnabled(locManager)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "Location enabled check failed: ${e.message}")
                 false
             }
             result.putBoolean("supported", ok)
             result.putBoolean("bluetoothOn", bluetoothOn)
             result.putBoolean("locationOn", locationOn)
+            result.putBoolean("hasBluetoothPermissions", hasBluetoothPermissions())
+            result.putBoolean("hasNearbyWifiPermission", hasNearbyWifiPermission())
+            result.putBoolean("hasLocationPermission", hasLocationPermission())
             result.putString(
                 "reason",
                 if (ok) "" else "Google Play Services is not available on this device (code $status)"
@@ -205,16 +369,40 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun startAdvertising(endpointInfo: String, promise: Promise) {
+        if (!hasBluetoothPermissions()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "Bluetooth permissions (SCAN/ADVERTISE/CONNECT) required for Nearby advertising")
+            return
+        }
+        if (!hasLocationPermission()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "Location permission required for Nearby advertising")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNearbyWifiPermission()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "NEARBY_WIFI_DEVICES permission required for Nearby Wi-Fi upgrade")
+            return
+        }
+        lastEndpointInfo = endpointInfo
+        wasAdvertising = true
+        if (customWifiUpgradeActive || connectedEndpoints.isNotEmpty() || pendingConnections.isNotEmpty()) {
+            promise.resolve(true)
+            return
+        }
         val options = AdvertisingOptions.Builder()
             .setStrategy(STRATEGY)
             .setLowPower(false)
+            .setDisruptiveUpgrade(true)
             .build()
         client.startAdvertising(endpointInfo.toByteArray(Charsets.UTF_8), SERVICE_ID, lifecycleCallback, options)
-            .addOnSuccessListener { promise.resolve(true) }
+            .addOnSuccessListener {
+                scheduleWatchdog()
+                promise.resolve(true)
+            }
             .addOnFailureListener { e ->
                 if (statusOf(e) == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING) {
+                    scheduleWatchdog()
                     promise.resolve(true)
                 } else {
+                    wasAdvertising = false
                     promise.reject("ERR_NEARBY_ADVERTISE", describe(e), e)
                 }
             }
@@ -222,16 +410,41 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun startDiscovery(promise: Promise) {
+        if (!hasBluetoothPermissions()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "Bluetooth permissions (SCAN/ADVERTISE/CONNECT) required for Nearby discovery")
+            return
+        }
+        if (!hasLocationPermission()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "Location permission required for Nearby discovery")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNearbyWifiPermission()) {
+            promise.reject("ERR_NEARBY_PERMISSION", "NEARBY_WIFI_DEVICES permission required for Nearby Wi-Fi upgrade")
+            return
+        }
+        wasDiscovering = true
+        discoveryStartedAtMs = System.currentTimeMillis()
+        if (customWifiUpgradeActive || connectedEndpoints.isNotEmpty() || pendingConnections.isNotEmpty()) {
+            Log.d(TAG, "Nearby startDiscovery deferred (upgrade=$customWifiUpgradeActive conn=${connectedEndpoints.size} pending=${pendingConnections.size})")
+            promise.resolve(true)
+            return
+        }
         val options = DiscoveryOptions.Builder()
             .setStrategy(STRATEGY)
             .setLowPower(false)
             .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
-            .addOnSuccessListener { promise.resolve(true) }
+            .addOnSuccessListener {
+                Log.i(TAG, "Nearby discovery started (strategy=P2P_POINT_TO_POINT, lowPower=false)")
+                scheduleWatchdog()
+                promise.resolve(true)
+            }
             .addOnFailureListener { e ->
                 if (statusOf(e) == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING) {
+                    scheduleWatchdog()
                     promise.resolve(true)
                 } else {
+                    wasDiscovering = false
                     promise.reject("ERR_NEARBY_DISCOVERY", describe(e), e)
                 }
             }
@@ -239,12 +452,14 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun stopAdvertising(promise: Promise) {
+        wasAdvertising = false
         client.stopAdvertising()
         promise.resolve(true)
     }
 
     @ReactMethod
     fun stopDiscovery(promise: Promise) {
+        wasDiscovering = false
         client.stopDiscovery()
         promise.resolve(true)
     }
@@ -252,6 +467,13 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     /** Tears down advertising, discovery and every connection; drops unsaved payloads. */
     @ReactMethod
     fun stopAll(promise: Promise) {
+        wasAdvertising = false
+        wasDiscovering = false
+        radioPausedForTransfer = false
+        customWifiUpgradeActive = false
+        pendingConnections.clear()
+        connectedEndpoints.clear()
+        mainHandler.removeCallbacks(watchdogRunnable)
         client.stopAllEndpoints()
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
         for (id in incoming.keys.toList()) discardIncoming(id)
@@ -266,15 +488,31 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun requestConnection(endpointId: String, endpointInfo: String, promise: Promise) {
+        pendingConnections.add(endpointId)
+        mainHandler.removeCallbacks(stalePendingRunnable)
+        mainHandler.postDelayed(stalePendingRunnable, PENDING_TIMEOUT_MS)
+        // Do NOT stop discovery/advertising before requestConnection(): stopping discovery
+        // clears GMS's endpoint cache and causes STATUS_ENDPOINT_UNKNOWN (8011).
         val options = ConnectionOptions.Builder()
             .setLowPower(false)
+            .setDisruptiveUpgrade(true)
             .build()
         client.requestConnection(endpointInfo.toByteArray(Charsets.UTF_8), endpointId, lifecycleCallback, options)
             .addOnSuccessListener { promise.resolve(true) }
             .addOnFailureListener { e ->
-                if (statusOf(e) == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
+                pendingConnections.remove(endpointId)
+                val code = statusOf(e)
+                if (code == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
+                    connectedEndpoints.add(endpointId)
                     promise.resolve(true)
                 } else {
+                    if (code == ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN) {
+                        Log.w(TAG, "requestConnection got STATUS_ENDPOINT_UNKNOWN (8011) for $endpointId; evicting stale endpoint")
+                        sendEvent("NearbyEndpointLost", Arguments.createMap().apply {
+                            putString("endpointId", endpointId)
+                        })
+                    }
+                    scheduleWatchdog()
                     promise.reject("ERR_NEARBY_CONNECT", describe(e), e)
                 }
             }
@@ -296,8 +534,17 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     @ReactMethod
     fun disconnect(endpointId: String, promise: Promise) {
+        pendingConnections.remove(endpointId)
+        connectedEndpoints.remove(endpointId)
         client.disconnectFromEndpoint(endpointId)
         dropIncomingFor(endpointId)
+        if (!customWifiUpgradeActive && !radioPausedForTransfer && wifiLockHolders.isEmpty() &&
+            connectedEndpoints.isEmpty() && pendingConnections.isEmpty() &&
+            (wasAdvertising || wasDiscovering)
+        ) {
+            resumeRadioAfterTransfer()
+            scheduleWatchdog()
+        }
         promise.resolve(true)
     }
 
@@ -482,6 +729,8 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            val latencyMs = if (discoveryStartedAtMs > 0L) System.currentTimeMillis() - discoveryStartedAtMs else -1L
+            Log.i(TAG, "Nearby endpoint found: $endpointId (${info.endpointName}) in ${latencyMs}ms")
             sendEvent("NearbyEndpointFound", Arguments.createMap().apply {
                 putString("endpointId", endpointId)
                 putString("endpointName", info.endpointName ?: "")
@@ -498,6 +747,11 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
     private val lifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            pendingConnections.add(endpointId)
+            mainHandler.removeCallbacks(stalePendingRunnable)
+            mainHandler.postDelayed(stalePendingRunnable, PENDING_TIMEOUT_MS)
+            // Keep advertising/discovery alive until onConnectionResult(SUCCESS) to avoid
+            // racing with acceptConnection() or clearing GMS's endpoint cache (8011).
             sendEvent("NearbyConnectionInitiated", Arguments.createMap().apply {
                 putString("endpointId", endpointId)
                 putString("endpointName", info.endpointName ?: "")
@@ -509,9 +763,25 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
 
         override fun onConnectionResult(endpointId: String, resolution: ConnectionResolution) {
             val code = resolution.status.statusCode
+            val connected = code == CommonStatusCodes.SUCCESS
+            pendingConnections.remove(endpointId)
+            if (pendingConnections.isEmpty()) mainHandler.removeCallbacks(stalePendingRunnable)
+            if (connected) {
+                connectedEndpoints.add(endpointId)
+                pauseRadioInternal("connection_established")
+            } else {
+                connectedEndpoints.remove(endpointId)
+                if (!customWifiUpgradeActive && !radioPausedForTransfer && wifiLockHolders.isEmpty() &&
+                    connectedEndpoints.isEmpty() && pendingConnections.isEmpty() &&
+                    (wasAdvertising || wasDiscovering)
+                ) {
+                    resumeRadioAfterTransfer()
+                    scheduleWatchdog()
+                }
+            }
             sendEvent("NearbyConnectionResult", Arguments.createMap().apply {
                 putString("endpointId", endpointId)
-                putBoolean("connected", code == CommonStatusCodes.SUCCESS)
+                putBoolean("connected", connected)
                 putInt("statusCode", code)
                 putString(
                     "statusMessage",
@@ -521,7 +791,16 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
         }
 
         override fun onDisconnected(endpointId: String) {
+            pendingConnections.remove(endpointId)
+            connectedEndpoints.remove(endpointId)
             dropIncomingFor(endpointId)
+            if (!customWifiUpgradeActive && !radioPausedForTransfer && wifiLockHolders.isEmpty() &&
+                connectedEndpoints.isEmpty() && pendingConnections.isEmpty() &&
+                (wasAdvertising || wasDiscovering)
+            ) {
+                resumeRadioAfterTransfer()
+                scheduleWatchdog()
+            }
             sendEvent("NearbyDisconnected", Arguments.createMap().apply {
                 putString("endpointId", endpointId)
             })
@@ -534,6 +813,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
                 BandwidthInfo.Quality.LOW -> "LOW"
                 else -> "UNKNOWN"
             }
+            Log.i(TAG, "Nearby bandwidth changed for $endpointId: $quality")
             sendEvent("NearbyBandwidthChanged", Arguments.createMap().apply {
                 putString("endpointId", endpointId)
                 putString("quality", quality)
@@ -743,7 +1023,10 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     private fun describe(e: Exception): String {
         val code = statusOf(e)
         return if (code >= 0) {
-            "Nearby status $code: ${e.localizedMessage ?: CommonStatusCodes.getStatusCodeString(code)}"
+            val raw = (e.localizedMessage ?: ConnectionsStatusCodes.getStatusCodeString(code))
+                .replace(Regex("^$code:\\s*"), "")
+                .trim()
+            "Nearby status $code: $raw"
         } else {
             e.localizedMessage ?: e.toString()
         }
@@ -768,6 +1051,7 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     }
 
     override fun invalidate() {
+        mainHandler.removeCallbacksAndMessages(null)
         client.stopAllEndpoints()
         for (id in outgoing.keys.toList()) releaseOutgoing(id)
         for (id in incoming.keys.toList()) discardIncoming(id)
@@ -779,11 +1063,14 @@ class NearbyModule(reactContext: ReactApplicationContext) : ReactContextBaseJava
     companion object {
         private const val TAG = "LocalShareNearby"
         const val SERVICE_ID = "com.rohan.localshare"
-        // P2P_CLUSTER handles simultaneous advertise + discover across 2+ nearby phones reliably.
-        private val STRATEGY: Strategy = Strategy.P2P_CLUSTER
+        // P2P_POINT_TO_POINT enables automatic high-bandwidth Wi-Fi Direct / SoftAP / Wi-Fi Aware
+        // upgrades (30-80+ MB/s). P2P_CLUSTER strictly forbids Wi-Fi Direct/Hotspot and caps at ~50 KB/s BT!
+        private val STRATEGY: Strategy = Strategy.P2P_POINT_TO_POINT
         /** ConnectionsClient.MAX_BYTES_DATA_SIZE (32 KiB). */
         const val MAX_BYTES_PAYLOAD = 32768
         private const val COPY_BUFFER = 512 * 1024
         private const val PROGRESS_INTERVAL_MS = 150L
+        private const val DISCOVERY_WATCHDOG_MS = 30_000L
+        private const val PENDING_TIMEOUT_MS = 15_000L
     }
 }

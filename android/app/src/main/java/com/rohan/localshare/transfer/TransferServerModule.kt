@@ -17,11 +17,17 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
-import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import android.os.Handler
+import android.os.Looper
 import com.rohan.localshare.crypto.EphemeralCertModule
 import com.rohan.localshare.crypto.HashingModule
+import com.rohan.localshare.discovery.UdpDiscoveryBeacon
+import com.rohan.localshare.service.NotificationHelper
+import com.rohan.localshare.service.TransferForegroundService
 import com.rohan.localshare.storage.ClipboardSyncState
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -110,6 +116,11 @@ class TransferServerModule(
     private val sessionTokens = ConcurrentHashMap<String, String>()
     /** "sessionId:fileId" -> (sha256 hex, byte count) computed while a file streamed in. */
     private val streamDigests = ConcurrentHashMap<String, Pair<String, Long>>()
+    /** "sessionId:fileId" -> aggregate bytes received across parallel /v1/range streams. */
+    private val parallelRangeBytes = ConcurrentHashMap<String, AtomicLong>()
+    /** "sessionId:fileId" -> completed [start, end) ranges for contiguous resume calculation. */
+    private val parallelCompletedRanges = ConcurrentHashMap<String, MutableList<Pair<Long, Long>>>()
+    private val parallelRangeGuard = Any()
     private val safeIdPattern = Regex("^[A-Za-z0-9._-]{1,128}$")
     @Volatile private var lastClipboardHash: String = ""
     private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet<Socket>()
@@ -121,41 +132,63 @@ class TransferServerModule(
     private val connectionKeepAlive = ThreadLocal.withInitial { false }
     private val activeTransferLockCount = AtomicInteger(0)
     private val wifiLockSync = Any()
-    private val wifiLock: WifiManager.WifiLock? by lazy {
-        try {
-            val wm = reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wm?.createWifiLock(mode, "LocalShare:ServerTransferLock")?.apply {
-                setReferenceCounted(false)
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     private fun acquireWifiLock() {
+        var started = false
         synchronized(wifiLockSync) {
             if (activeTransferLockCount.incrementAndGet() == 1) {
-                try {
-                    wifiLock?.let { if (!it.isHeld) it.acquire() }
-                } catch (_: Exception) {}
+                started = true
             }
+        }
+        TransferForegroundService.acquireTransferLocks(reactApplicationContext)
+        if (started) {
+            sendEvent("TransferActivityChanged", Arguments.createMap().apply {
+                putBoolean("active", true)
+                putString("direction", "receive")
+            })
         }
     }
 
     private fun releaseWifiLock() {
+        var stopped = false
         synchronized(wifiLockSync) {
             if (activeTransferLockCount.decrementAndGet() <= 0) {
                 activeTransferLockCount.set(0)
-                try {
-                    wifiLock?.let { if (it.isHeld) it.release() }
-                } catch (_: Exception) {}
+                stopped = true
             }
+        }
+        TransferForegroundService.releaseTransferLocks()
+        if (stopped) {
+            sendEvent("TransferActivityChanged", Arguments.createMap().apply {
+                putBoolean("active", false)
+                putString("direction", "receive")
+            })
+        }
+    }
+
+    private fun recordCompletedRange(key: String, start: Long, end: Long) {
+        synchronized(parallelRangeGuard) {
+            val list = parallelCompletedRanges.getOrPut(key) { mutableListOf() }
+            list.add(Pair(start, end))
+        }
+    }
+
+    private fun computeContiguousResumeOffset(key: String, partFile: File): Long {
+        synchronized(parallelRangeGuard) {
+            val ranges = parallelCompletedRanges[key]
+            if (ranges.isNullOrEmpty()) {
+                return if (partFile.isFile) partFile.length() else 0L
+            }
+            val sorted = ranges.sortedBy { it.first }
+            var contiguous = 0L
+            for ((s, e) in sorted) {
+                if (s <= contiguous) {
+                    if (e > contiguous) contiguous = e
+                } else {
+                    break
+                }
+            }
+            return contiguous
         }
     }
 
@@ -178,6 +211,7 @@ class TransferServerModule(
     }
 
     init {
+        LocalNetworkBinder.init(reactContext)
         receivedDir = resolveReceivedDir(reactContext)
         chunkEngine = ChunkEngine(receivedDir)
         loadPersistedTokens()
@@ -196,7 +230,9 @@ class TransferServerModule(
                     if (h.length == 64) pairedTokenHashes.add(h)
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("TransferServerModule", "Failed loading persisted paired tokens: ${e.message}")
+        }
     }
 
     private fun persistTokens() {
@@ -204,7 +240,9 @@ class TransferServerModule(
             val arr = JSONArray()
             synchronized(pairedTokenHashes) { pairedTokenHashes.forEach { arr.put(it) } }
             tokenPrefs().edit().putString("hashes_json", arr.toString()).apply()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("TransferServerModule", "Failed persisting paired tokens: ${e.message}")
+        }
     }
 
     private fun issueAccessToken(): String {
@@ -259,13 +297,17 @@ class TransferServerModule(
         sessionTimestamps.remove(sessionId)
         approvalResults.remove(sessionId)
         pendingApprovals.remove(sessionId)?.countDown()
+        NotificationHelper.cancelRequestNotification(reactApplicationContext, sessionId)
         if (removeParts && sessionJson != null) {
             val filesArr = sessionJson.optJSONArray("files")
             if (filesArr != null) {
                 for (i in 0 until filesArr.length()) {
                     val fid = filesArr.optJSONObject(i)?.optString("fileId").orEmpty()
                     if (safeIdPattern.matches(fid)) {
-                        streamDigests.remove("$sessionId:$fid")
+                        val key = "$sessionId:$fid"
+                        streamDigests.remove(key)
+                        parallelRangeBytes.remove(key)
+                        synchronized(parallelRangeGuard) { parallelCompletedRanges.remove(key) }
                         val part = File(receivedDir, "$fid.localshare.part")
                         if (part.exists()) part.delete()
                     }
@@ -307,6 +349,7 @@ class TransferServerModule(
         if (info.hasKey("deviceId")) selfDeviceId = info.getString("deviceId") ?: selfDeviceId
         if (info.hasKey("displayName")) selfDisplayName = info.getString("displayName") ?: selfDisplayName
         if (info.hasKey("platform")) selfPlatform = info.getString("platform") ?: selfPlatform
+        ClipboardSyncState.saveSelfMetadata(reactApplicationContext, selfDeviceId, selfDisplayName, selfPlatform)
     }
 
     @ReactMethod
@@ -319,16 +362,25 @@ class TransferServerModule(
         isRunning = false
         try {
             existing?.close()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.d("TransferServerModule", "Previous server socket close warning: ${e.message}")
+        }
 
         try {
-            // Configure SO_RCVBUF before bind() when supported so the kernel advertises a large TCP window.
+            // Configure SO_RCVBUF (2 MB, fallback 1 MB) before bind() so kernel advertises a large TCP window.
             val sock = ServerSocket()
             sock.reuseAddress = true
             try {
-                sock.receiveBufferSize = 1024 * 1024
-            } catch (_: Exception) {}
-            sock.bind(InetSocketAddress(port))
+                sock.receiveBufferSize = 2 * 1024 * 1024
+            } catch (bufErr: Exception) {
+                Log.d("TransferServerModule", "HTTP SO_RCVBUF 2MB failed, trying 1MB: ${bufErr.message}")
+                try {
+                    sock.receiveBufferSize = 1024 * 1024
+                } catch (fallbackErr: Exception) {
+                    Log.w("TransferServerModule", "HTTP SO_RCVBUF 1MB fallback failed: ${fallbackErr.message}")
+                }
+            }
+            sock.bind(InetSocketAddress("0.0.0.0", port))
             serverSocket = sock
             val boundPort = sock.localPort
             isRunning = true
@@ -430,9 +482,14 @@ class TransferServerModule(
             for (sock in activeSockets.toList()) {
                 try {
                     sock.close()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.d("TransferServerModule", "Active socket close warning: ${e.message}")
+                }
             }
             activeSockets.clear()
+            streamDigests.clear()
+            parallelRangeBytes.clear()
+            synchronized(parallelRangeGuard) { parallelCompletedRanges.clear() }
             acceptThread = null
             promise?.resolve(true)
         } catch (e: Exception) {
@@ -446,6 +503,7 @@ class TransferServerModule(
      */
     @ReactMethod
     fun respondToSession(sessionId: String, accepted: Boolean, reason: String, promise: Promise? = null) {
+        NotificationHelper.cancelRequestNotification(reactApplicationContext, sessionId)
         approvalResults[sessionId] = accepted
         if (!accepted && reason.isNotEmpty()) {
             approvalReasons[sessionId] = reason
@@ -624,9 +682,10 @@ class TransferServerModule(
             output.write(header.toByteArray(Charsets.UTF_8))
             acquireWifiLock()
             try {
+                val transferBufSize = 1024 * 1024
                 FileInputStream(target).use { fis ->
                     fis.channel.position(start)
-                    val buffer = ByteArray(256 * 1024)
+                    val buffer = ByteArray(transferBufSize)
                     var remaining = length
                     while (remaining > 0) {
                         val read = fis.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
@@ -650,8 +709,8 @@ class TransferServerModule(
         output.write(header.toByteArray(Charsets.UTF_8))
         acquireWifiLock()
         try {
-            BufferedInputStream(FileInputStream(target), 256 * 1024).use { input ->
-                val buf = ByteArray(256 * 1024)
+            BufferedInputStream(FileInputStream(target), 1024 * 1024).use { input ->
+                val buf = ByteArray(1024 * 1024)
                 while (true) {
                     val r = input.read(buf)
                     if (r == -1) break
@@ -1251,18 +1310,22 @@ class TransferServerModule(
     }
 
     /**
-     * Read the system clipboard text on the main UI thread.
+     * Read the system clipboard text on the main Looper using applicationContext
+     * (never depends on an active React Native Activity). Blocks sensitive clips on API 33+.
      */
     private fun readClipboardText(): String {
+        val appCtx = reactApplicationContext.applicationContext
         var result = ""
         val latch = CountDownLatch(1)
-        UiThreadUtil.runOnUiThread {
+        Handler(Looper.getMainLooper()).post {
             try {
-                val manager = reactApplicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = manager.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    result = clip.getItemAt(0).coerceToText(reactApplicationContext)?.toString() ?: ""
+                val manager = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = manager?.primaryClip
+                if (clip != null && clip.itemCount > 0 && !ClipboardSyncState.isSensitiveClip(clip)) {
+                    result = clip.getItemAt(0).coerceToText(appCtx)?.toString() ?: ""
                 }
+            } catch (e: Exception) {
+                Log.w("TransferServerModule", "readClipboardText failed: ${e.message}")
             } finally {
                 latch.countDown()
             }
@@ -1272,14 +1335,17 @@ class TransferServerModule(
     }
 
     /**
-     * Write text to the system clipboard on the main UI thread.
+     * Write text to the system clipboard on the main Looper using applicationContext.
      */
     private fun writeClipboardText(text: String) {
+        val appCtx = reactApplicationContext.applicationContext
         val latch = CountDownLatch(1)
-        UiThreadUtil.runOnUiThread {
+        Handler(Looper.getMainLooper()).post {
             try {
-                val manager = reactApplicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                manager.setPrimaryClip(ClipData.newPlainText("LocalShare", text))
+                val manager = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                manager?.setPrimaryClip(ClipData.newPlainText("LocalShare", text))
+            } catch (e: Exception) {
+                Log.w("TransferServerModule", "writeClipboardText failed: ${e.message}")
             } finally {
                 latch.countDown()
             }
@@ -1339,12 +1405,23 @@ class TransferServerModule(
     private fun handleClient(clientSocket: Socket) {
         try {
             clientSocket.tcpNoDelay = true
+            clientSocket.keepAlive = true
             clientSocket.soTimeout = 120_000
-            clientSocket.receiveBufferSize = 1024 * 1024
-            clientSocket.sendBufferSize = 1024 * 1024
+            try {
+                clientSocket.receiveBufferSize = 2 * 1024 * 1024
+                clientSocket.sendBufferSize = 2 * 1024 * 1024
+            } catch (bufErr: Exception) {
+                Log.d("TransferServerModule", "Client socket 2MB buffer failed, trying 1MB: ${bufErr.message}")
+                try {
+                    clientSocket.receiveBufferSize = 1024 * 1024
+                    clientSocket.sendBufferSize = 1024 * 1024
+                } catch (fallbackErr: Exception) {
+                    Log.w("TransferServerModule", "Client socket 1MB buffer fallback failed: ${fallbackErr.message}")
+                }
+            }
             clientSocket.use { s ->
-                val input = BufferedInputStream(s.getInputStream(), 256 * 1024)
-                val output = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
+                val input = BufferedInputStream(s.getInputStream(), 512 * 1024)
+                val output = BufferedOutputStream(s.getOutputStream(), 128 * 1024)
                 while (isRunning) {
                     connectionKeepAlive.set(false)
                     val requestLine = readHeaderLine(input) ?: return
@@ -1456,6 +1533,7 @@ class TransferServerModule(
                 try {
                 when {
                     path == "/v1/info" && method == "GET" -> {
+                        val wifi = LocalNetworkBinder.getWifiTelemetry(reactApplicationContext)
                         val json = JSONObject().apply {
                             put("deviceId", selfDeviceId)
                             put("displayName", selfDisplayName)
@@ -1464,8 +1542,49 @@ class TransferServerModule(
                             put("securePort", securePort)
                             put("platform", selfPlatform)
                             put("useTls", securePort > 0)
+                            put("udpDiscoveryPort", UdpDiscoveryBeacon.DISCOVERY_PORT)
+                            put("parallelStreams", true)
+                            put("maxStreams", 4)
+                            put("transportBand", wifi.band)
+                            put("linkSpeedMbps", wifi.linkSpeedMbps)
                         }
                         sendJsonResponse(output, 200, json)
+                    }
+
+                    path == "/v1/peer/announce" && method == "POST" -> {
+                        val body = JSONObject(String(readBody(), Charsets.UTF_8))
+                        val peerId = body.optString("deviceId", "")
+                        if (!safeIdPattern.matches(peerId) || peerId == selfDeviceId) {
+                            sendJsonResponse(output, 200, JSONObject().put("ignored", true))
+                        } else {
+                            val socketRemote = s.inetAddress?.hostAddress?.removePrefix("/")?.substringBefore('%') ?: ""
+                            var peerAddress = body.optString("address", "").trim()
+                            if (socketRemote.isNotEmpty() && socketRemote != "127.0.0.1" && socketRemote != "::1" && socketRemote != "0.0.0.0") {
+                                peerAddress = socketRemote
+                            }
+                            if (peerAddress.isNotEmpty() && peerAddress != "127.0.0.1") {
+                                val params = Arguments.createMap().apply {
+                                    putString("deviceId", peerId)
+                                    putString("displayName", body.optString("displayName", "Device ($peerAddress)"))
+                                    putString("address", peerAddress)
+                                    putInt("port", body.optInt("port", 53318))
+                                    putInt("securePort", body.optInt("securePort", 0))
+                                    putString("fingerprint", body.optString("fingerprint", ""))
+                                    putString("platform", body.optString("platform", "android"))
+                                    putString("discoveryChannel", "echo")
+                                }
+                                sendEvent("PeerFound", params)
+                            }
+                            sendJsonResponse(output, 200, JSONObject().apply {
+                                put("ok", true)
+                                put("deviceId", selfDeviceId)
+                                put("displayName", selfDisplayName)
+                                put("port", s.localPort)
+                                put("securePort", securePort)
+                                put("fingerprint", certModule.getFingerprint())
+                                put("platform", selfPlatform)
+                            })
+                        }
                     }
 
                     (path == "/api/localsend/v2/info" || path == "/v2/info") && method == "GET" -> {
@@ -1560,6 +1679,7 @@ class TransferServerModule(
                         val answered = latch.await(30, TimeUnit.SECONDS)
                         val accepted = approvalResults.remove(sessionId) ?: false
                         pendingApprovals.remove(sessionId)
+                        NotificationHelper.cancelRequestNotification(reactApplicationContext, sessionId)
 
                         if (!accepted) {
                             if (!answered) {
@@ -1595,10 +1715,96 @@ class TransferServerModule(
                                 put("accepted", true)
                                 put("sessionToken", sessionToken)
                                 put("resume", resumeObj)
-                                // Senders may upload each file as one request to /v1/stream.
+                                // Senders may upload each file as one request to /v1/stream or striped across /v1/range.
                                 put("stream", true)
+                                put("parallelStreams", true)
+                                put("maxStreams", 4)
                             }
                             sendJsonResponse(output, 200, resp)
+                        }
+                    }
+
+                    path == "/v1/resume" && method == "GET" -> {
+                        val sessionId = urlQueryParam(requestTarget, "sessionId").orEmpty()
+                        val fileId = urlQueryParam(requestTarget, "fileId").orEmpty()
+                        val validId = safeIdPattern.matches(fileId) && !fileId.all { it == '.' }
+                        if (!acceptedSessions.contains(sessionId) || !hasValidSessionToken(sessionId, headers) || !validId) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Unknown or unapproved session/file"))
+                        } else {
+                            val partFile = File(receivedDir, "$fileId.localshare.part")
+                            val digestKey = "$sessionId:$fileId"
+                            val safeOffset = computeContiguousResumeOffset(digestKey, partFile)
+                            // Reset parallel progress accumulator on resume so retries never exceed 100%.
+                            parallelRangeBytes[digestKey]?.set(safeOffset)
+                            val receivedBytes = safeOffset
+                            sendJsonResponse(output, 200, JSONObject().apply {
+                                put("sessionId", sessionId)
+                                put("fileId", fileId)
+                                put("offset", safeOffset)
+                                put("receivedBytes", receivedBytes)
+                            })
+                        }
+                    }
+
+                    path == "/v1/range" && method == "PUT" -> {
+                        val sessionId = headers["x-localshare-session-id"] ?: ""
+                        val fileId = headers["x-file-id"] ?: ""
+                        val offset = headers["x-offset"]?.toLongOrNull() ?: -1L
+                        val fileObj = activeSessions[sessionId]?.optJSONArray("files")?.let { arr ->
+                            (0 until arr.length())
+                                .mapNotNull { arr.optJSONObject(it) }
+                                .firstOrNull { it.optString("fileId") == fileId }
+                        }
+                        val declaredSize = fileObj?.optLong("fileSize", 0L) ?: 0L
+                        val validId = safeIdPattern.matches(fileId) && !fileId.all { it == '.' }
+                        val partFile = File(receivedDir, "$fileId.localshare.part")
+
+                        if (!acceptedSessions.contains(sessionId) || !hasValidSessionToken(sessionId, headers) || fileObj == null || !validId) {
+                            sendJsonResponse(output, 403, JSONObject().put("error", "Unknown or unapproved session/file"))
+                        } else if (isChunked || offset < 0L || contentLengthLong < 0L || offset + contentLengthLong > declaredSize) {
+                            sendJsonResponse(output, 409, JSONObject().put("error", "Invalid parallel range bounds"))
+                        } else {
+                            enterSessionWork(sessionId)
+                            val digestKey = "$sessionId:$fileId"
+                            streamDigests.remove(digestKey)
+                            val aggregate = parallelRangeBytes.computeIfAbsent(digestKey) { AtomicLong(0L) }
+                            val rawBuf = ByteArray(1024 * 1024)
+                            val directBuf = ByteBuffer.allocateDirect(1024 * 1024)
+                            var received = 0L
+                            acquireWifiLock()
+                            try {
+                                java.io.RandomAccessFile(partFile, "rw").use { raf ->
+                                    val channel = raf.channel
+                                    var writePos = offset
+                                    while (received < contentLengthLong) {
+                                        val toRead = minOf(rawBuf.size.toLong(), contentLengthLong - received).toInt()
+                                        val r = input.read(rawBuf, 0, toRead)
+                                        if (r == -1) break
+                                        directBuf.clear()
+                                        directBuf.put(rawBuf, 0, r)
+                                        directBuf.flip()
+                                        while (directBuf.hasRemaining()) {
+                                            writePos += channel.write(directBuf, writePos)
+                                        }
+                                        received += r
+                                        val totalSoFar = minOf(declaredSize, aggregate.addAndGet(r.toLong()))
+                                        emitReceiveProgress(sessionId, fileId, totalSoFar, false)
+                                    }
+                                }
+                            } finally {
+                                releaseWifiLock()
+                                leaveSessionWork(sessionId)
+                            }
+                            if (received < contentLengthLong) return
+                            recordCompletedRange(digestKey, offset, offset + received)
+                            connectionKeepAlive.set(clientWantsKeepAlive)
+                            emitReceiveProgress(sessionId, fileId, minOf(declaredSize, aggregate.get()), true)
+                            sendJsonResponse(output, 200, JSONObject().apply {
+                                put("sessionId", sessionId)
+                                put("fileId", fileId)
+                                put("offset", offset)
+                                put("received", received)
+                            })
                         }
                     }
 
@@ -1632,12 +1838,12 @@ class TransferServerModule(
                             val digestKey = "$sessionId:$fileId"
                             streamDigests.remove(digestKey)
                             val digest = if (offset == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
-                            val buffer = ByteArray(512 * 1024)
+                            val buffer = ByteArray(1024 * 1024)
                             var received = 0L
                             acquireWifiLock()
                             try {
                                 if (offset == 0L) {
-                                    BufferedOutputStream(FileOutputStream(partFile, false), 512 * 1024).use { bos ->
+                                    BufferedOutputStream(FileOutputStream(partFile, false), 1024 * 1024).use { bos ->
                                         while (received < contentLengthLong) {
                                             val toRead = minOf(buffer.size.toLong(), contentLengthLong - received).toInt()
                                             val r = input.read(buffer, 0, toRead)
@@ -1819,6 +2025,8 @@ class TransferServerModule(
                         // Reuse the hash computed while the file streamed in when it covers the
                         // whole file; otherwise (chunked or resumed upload) read the file back.
                         val cachedDigest = streamDigests.remove("$sessionId:$fileId")
+                        parallelRangeBytes.remove("$sessionId:$fileId")
+                        synchronized(parallelRangeGuard) { parallelCompletedRanges.remove("$sessionId:$fileId") }
                         val actualSha = if (cachedDigest != null && cachedDigest.second == partFile.length()) {
                             cachedDigest.first
                         } else {
@@ -1849,7 +2057,9 @@ class TransferServerModule(
                                     null,
                                     null
                                 )
-                            } catch (_: Exception) {}
+                            } catch (scanErr: Exception) {
+                                Log.d("TransferServerModule", "MediaScanner scanFile warning: ${scanErr.message}")
+                            }
 
                             invalidateCategoryCountsCache()
                             val metrics = sessionMetricsMap[sessionId]
@@ -2114,6 +2324,18 @@ class TransferServerModule(
                             issueAccessToken()
                         }
                         connectedPeer = body
+                        val peerCallbackToken = body.optString("accessToken", "")
+                        ClipboardSyncState.saveActivePeer(
+                            reactApplicationContext,
+                            ClipboardSyncState.BgPeer(
+                                deviceId = body.optString("deviceId").ifEmpty { resolvedAddress },
+                                displayName = body.optString("displayName").ifEmpty { resolvedAddress },
+                                address = resolvedAddress,
+                                port = body.optInt("port", 53318),
+                                accessToken = peerCallbackToken,
+                                clipboardSyncEnabled = body.optBoolean("clipboardSync", true)
+                            )
+                        )
                         val resp = JSONObject().apply {
                             put("connected", true)
                             put("accessToken", issuedToken)
@@ -2138,8 +2360,30 @@ class TransferServerModule(
                         sendJsonResponse(output, 200, resp)
                     }
 
+                    path == "/v1/upgrade/release" && method == "POST" -> {
+                        val body = try {
+                            val raw = readBody()
+                            if (raw.isNotEmpty()) JSONObject(String(raw, Charsets.UTF_8)) else JSONObject()
+                        } catch (e: Exception) {
+                            Log.d("TransferServerModule", "Invalid /v1/upgrade/release body: ${e.message}")
+                            JSONObject()
+                        }
+                        val token = headers["x-localshare-upgrade-token"]
+                            ?: body.optString("upgradeToken", "")
+                        val action = body.optString("action", "idle_keepalive")
+                        sendEvent("DirectWifiReleaseRequested", Arguments.createMap().apply {
+                            putString("upgradeToken", token)
+                            putString("action", action)
+                        })
+                        sendJsonResponse(output, 200, JSONObject().put("ok", true).put("action", action))
+                    }
+
                     path == "/v1/live/disconnect" && method == "POST" -> {
+                        val oldPeerId = connectedPeer?.optString("deviceId")
                         connectedPeer = null
+                        if (!oldPeerId.isNullOrEmpty()) {
+                            ClipboardSyncState.removeActivePeer(reactApplicationContext, oldPeerId)
+                        }
                         sendEvent("LivePeerDisconnected", null)
                         sendJsonResponse(output, 200, JSONObject().put("disconnected", true))
                     }
@@ -2169,7 +2413,7 @@ class TransferServerModule(
                         val md = java.security.MessageDigest.getInstance("SHA-256")
                         val incomingHash = md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { String.format("%02x", it) }
 
-                        if (incomingHash.isNotEmpty() && (incomingHash == lastClipboardHash || incomingHash == ClipboardSyncState.lastHash)) {
+                        if (incomingHash.isNotEmpty() && (incomingHash == lastClipboardHash || !ClipboardSyncState.shouldApplyIncoming(text))) {
                             sendJsonResponse(output, 200, JSONObject().apply {
                                 put("success", true)
                                 put("ignored", true)
@@ -2177,7 +2421,7 @@ class TransferServerModule(
                         } else {
                             if (incomingHash.isNotEmpty()) {
                                 lastClipboardHash = incomingHash
-                                ClipboardSyncState.lastHash = incomingHash
+                                ClipboardSyncState.markHash(incomingHash)
                             }
                             writeClipboardText(text)
                             val eventParams = Arguments.createMap().apply {
@@ -2223,45 +2467,36 @@ class TransferServerModule(
     }
 
     private fun showIncomingRequestNotification(sessionId: String, senderName: String, fileCount: Int) {
-        // Posting without POST_NOTIFICATIONS throws SecurityException on Android 13+.
-        if (!canPostNotifications()) return
+        if (!NotificationHelper.canPostNotifications(reactApplicationContext)) return
         try {
-            val manager = reactApplicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
-                    REQUEST_CHANNEL_ID,
-                    "Incoming Transfer Requests",
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = "Alerts when a nearby device wants to send files"
-                }
-                manager.createNotificationChannel(channel)
-            }
-
+            NotificationHelper.ensureChannels(reactApplicationContext)
+            val notifId = NotificationHelper.REQUEST_NOTIFICATION_BASE_ID + (sessionId.hashCode() and 0xFFFF)
             val launchIntent = reactApplicationContext.packageManager
                 .getLaunchIntentForPackage(reactApplicationContext.packageName)
                 ?.apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP }
             val contentIntent = launchIntent?.let {
                 android.app.PendingIntent.getActivity(
                     reactApplicationContext,
-                    sessionId.hashCode(),
+                    notifId,
                     it,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
                 )
             }
 
-            val notification = NotificationCompat.Builder(reactApplicationContext, REQUEST_CHANNEL_ID)
+            val notification = NotificationCompat.Builder(reactApplicationContext, NotificationHelper.REQUEST_CHANNEL_ID)
                 .setContentTitle("Incoming file transfer")
                 .setContentText("Incoming file transfer from $senderName ($fileCount file(s))")
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setOngoing(false)
                 .setAutoCancel(true)
                 .apply { if (contentIntent != null) setContentIntent(contentIntent) }
                 .build()
 
-            manager.notify(REQUEST_NOTIFICATION_ID + (sessionId.hashCode() and 0xFFFF), notification)
+            NotificationHelper.trackRequestNotification(sessionId, notifId)
+            NotificationManagerCompat.from(reactApplicationContext).notify(notifId, notification)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.w("TransferServerModule", "showIncomingRequestNotification failed: ${e.message}")
         }
     }
 
@@ -2280,9 +2515,14 @@ class TransferServerModule(
         metrics.transferredBytes = transferred
         val now = System.currentTimeMillis()
         val elapsed = now - metrics.lastEmittedTime
-        if (!force && elapsed < 150) return
+        if (!force && elapsed < 120) return
         sessionTimestamps[sessionId] = now
-        val speed = if (elapsed > 0) ((transferred - metrics.lastEmittedBytes) * 1000.0) / elapsed else 0.0
+        val totalElapsed = maxOf(1L, now - metrics.startTime)
+        val speed = if (totalElapsed >= 350L || force) {
+            (transferred * 1000.0) / totalElapsed
+        } else {
+            0.0
+        }
         metrics.lastEmittedTime = now
         metrics.lastEmittedBytes = transferred
         val params = Arguments.createMap().apply {
@@ -2298,9 +2538,27 @@ class TransferServerModule(
         sendEvent("ReceiveProgress", params)
     }
 
+    private fun httpReasonPhrase(statusCode: Int): String = when (statusCode) {
+        200 -> "OK"
+        201 -> "Created"
+        204 -> "No Content"
+        206 -> "Partial Content"
+        400 -> "Bad Request"
+        401 -> "Unauthorized"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        409 -> "Conflict"
+        413 -> "Payload Too Large"
+        416 -> "Range Not Satisfiable"
+        429 -> "Too Many Requests"
+        431 -> "Request Header Fields Too Large"
+        500 -> "Internal Server Error"
+        else -> "Error"
+    }
+
     private fun sendJsonResponse(output: OutputStream, statusCode: Int, json: JSONObject) {
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
-        val statusText = if (statusCode == 200) "OK" else if (statusCode == 404) "Not Found" else "Error"
+        val statusText = httpReasonPhrase(statusCode)
         val header = "HTTP/1.1 $statusCode $statusText\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +

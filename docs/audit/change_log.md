@@ -1841,3 +1841,270 @@ On Windows Winsock, a listener on `127.0.0.1:P` and a wildcard listener on `0.0.
    - `src/engine/providers.js`: route `direction==='send'` to `submitSendPin`; `mode==='display'` keeps the challenge alive so the sender's retry verifies it.
    - `App.js`: pass `error` to `PinDialog`.
 4. **Verification**: `tsc --noEmit` exit 0; `eslint --max-warnings=0` exit 0; unit **189/189** (incl. new `SendController PIN challenge` test using a real HTTP server); integration **82/82**. Kotlin not compiled here (no JDK/SDK) — requires on-device build.
+
+
+## [PC Discovery Queue, Disconnect Bounce, Connected Spinner & PC Connect Fixes]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED, TESTED & REBUILT (Android Release APKs + Windows `.exe` & Setup installer ready)
+
+### Entry 2026-12-30.6: Four Live-Link & Discovery Fixes
+1. **Mobile Not Showing PC (OkHttp Dispatcher Queue Saturation)**:
+   - Confirmed Windows Firewall allows `localshare.exe` inbound TCP; root cause was `batchSize = 40` × parallel ports (`53318`, `53328`, `53317`) exceeding OkHttp's default `maxRequests = 64` dispatcher limit, so queued probes were aborted by the `350ms` `AbortController` before sending packets.
+   - `src/engine/LocalShareNode.js`: reduced `batchSize` to `12`, raised probe timeout to `700ms`, and probed fallback port `53328` only after `53318` fails without timing out.
+2. **Disconnect Auto-Reconnect Bounce Loop**:
+   - `src/engine/LocalShareNode.js`: added `this.userDisconnected` (set `true` on `disconnectLive()` and `onLivePeerDisconnected()`, cleared on `connectToPeer()` / `onLivePeerConnected()`), gated auto-reconnect on `!this.userDisconnected`, cleared local state immediately in `disconnectLive()`, and added a `3000ms` `AbortController` timeout on `/v1/live/disconnect`.
+   - `nodejs-assets/nodejs-project/transfer-gateway.js`: passed `{ reason: 'peer' }` to `onLiveDisconnected({ reason: 'peer' })`.
+   - `desktop/engine/desktop-node.js`: set `this.userDisconnected = true` in `onLiveDisconnected` when `meta?.reason === 'peer'`.
+3. **Connected Scanning Spinner**:
+   - `src/screens/DevicesScreen.js`: rendered the `ActivityIndicator` only when `isDiscovering && !isConnected`.
+4. **PC-Initiated Connect Broken (`/api/live/connect` Drift)**:
+   - `desktop/engine/desktop-node.js`: updated `/api/live/connect` to refresh `this.localIp`, pass `40000ms` timeout (matching Android's 30s approval latch), handle `viaHotspot` empty address, merge via `upsertPeerRecord`, and return real error messages.
+   - `desktop/public/app.js`: surfaced real connecting/error toast feedback in `connectToPeerLive()`.
+5. **Tests & Rebuilt Artifacts**:
+   - Added `disconnectLive` regression test in `test/unit/node.test.js` (real local HTTP server).
+   - `build_release.ps1`: Anti-Fake audit clean, `eslint` + `tsc --noEmit` exit 0, **22/22 unit (190/190)**, **9/9 integration (82/82)**, `assembleRelease` **`BUILD SUCCESSFUL`** (2m 27s).
+   - `app-arm64-v8a-release.apk` (18.71 MB, SHA256: `0BBAC4827A6B1D222D1996E7383AD0287100AABFCBDC2828D36FE811D87BF1D7`).
+   - `app-universal-release.apk` (38.45 MB, SHA256: `0B26DE342EFC31AD773853F8D15CD669E913FC6428ABC31F8F34002D3E1B5112`).
+   - `LocalShare.exe` (168.84 MB) & `LocalShare-Setup-1.2.84.exe` (103.79 MB) rebuilt.
+
+## [High-Speed P2P Transfer, Bidirectional Discovery & Diagnostic Telemetry]
+- **Date**: 2026-12-30
+- **Status**: IMPLEMENTED, COMPILED & TESTED (hardware 2-phone RF benchmarks pending)
+
+### Entry 2026-12-30.7: Phase 1–3 Audit & Fixes
+1. **Permissions, Locks & Foreground Service**:
+   - `android/app/src/main/AndroidManifest.xml`: added `FOREGROUND_SERVICE_CONNECTED_DEVICE` and changed `TransferForegroundService` to `foregroundServiceType="connectedDevice|dataSync"`.
+   - `android/app/src/main/java/com/rohan/localshare/service/TransferForegroundService.kt`: API 34+ `connectedDevice|dataSync` type resolution with fallback to `dataSync`; added ref-counted `acquireTransferLocks()` / `releaseTransferLocks()` managing `PARTIAL_WAKE_LOCK` (30-min timeout, renewed) + `WIFI_MODE_FULL_LOW_LATENCY` (pre-API-29 `HIGH_PERF` fallback).
+   - `android/app/src/main/java/com/rohan/localshare/nearby/NearbyModule.kt`: switched to shared `TransferForegroundService` WakeLock+WifiLock; pauses Nearby advertising & discovery during active FILE payloads and resumes afterward; added `setDisruptiveUpgrade(true)`.
+2. **Bidirectional Self-Healing Discovery**:
+   - `android/app/src/main/java/com/rohan/localshare/discovery/UdpDiscoveryBeacon.kt` (new): multi-interface UDP multicast (`239.255.77.77:53321`) + subnet broadcast across active non-loopback IPv4 interfaces (`wlan0`, `p2p-wlan0-0`, `ap0`, `swlan0`), filtering `fe80::`/loopback/cellular, plus direct `sendUnicastEcho()`.
+   - `android/app/src/main/java/com/rohan/localshare/discovery/NsdDiscoveryModule.kt`: holds ref-counted `MulticastLock` across both registration and discovery; uses `registerServiceInfoCallback()` on API 34+ with serial `resolveService()` queue on API < 34; restarts stalled discovery every 110s; wires `UdpDiscoveryBeacon`, `pauseDiscovery()`, `resumeDiscovery()`, `sendUnicastEcho()`, and `getActiveIpv4Addresses()`.
+   - `android/app/src/main/java/com/rohan/localshare/discovery/BleDiscoveryModule.kt`: checks `isMultipleAdvertisementSupported`, verifies <= 31-byte legacy advertise budget (primary 21B, scanResponse <= 28B), emits `BleAdvertiseFailed` with readable error codes.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt` & `nodejs-assets/nodejs-project/transfer-gateway.js`: added public `POST /v1/peer/announce` endpoint for direct unicast echo.
+   - `src/engine/LocalShareNode.js`: starts BLE advertising+scanning (10B compact ID) alongside mDNS/UDP/Nearby; performs multi-interface subnet scanning via `getActiveIpv4Addresses()`; sends throttled (15s) unicast UDP+HTTP echo back to newly sighted LAN peers; ref-counted `_enterTransferRadioQuiet()` / `_exitTransferRadioQuiet()` pauses BLE/mDNS/UDP/P2P/subnet discovery during active transfers.
+3. **5GHz Direct Transport & Explicit `Network.bindSocket()`**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/LocalNetworkBinder.kt` (new): tracks preferred `Network` handle (excluding `TRANSPORT_CELLULAR`), calls `network.bindSocket(socket)` before `connect()`, records confirmed bound interface name, and reads real `WifiInfo.linkSpeed` / frequency / band.
+   - `android/app/src/main/java/com/rohan/localshare/discovery/WifiDirectModule.kt` (new) + `LocalSharePackage.kt`: real `WifiP2pManager` with stale `removeGroup()` cleanup, `GROUP_OWNER_BAND_5GHZ` group creation (API 29+, fallback to `GROUP_OWNER_BAND_AUTO`), idle discovery refresh (90s), `pausePeerDiscovery()` during transfers, `WifiNetworkSpecifier` + `NetworkCallback` binding into `LocalNetworkBinder`, and `getNetworkDiagnostics()`.
+   - `android/app/src/main/java/com/rohan/localshare/bootstrap/LocalHotspot.kt`: uses shared `TransferForegroundService` locks, reads negotiated `SoftApConfiguration` band via safe reflection (`Unknown` fallback), and updates `LocalNetworkBinder` metadata.
+4. **High-Throughput Streaming Engine & Resumable Transfers**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt`: wraps OkHttp sockets in `BoundSocket` calling `LocalNetworkBinder.bindSocket()` before `connect()`; 2 MB `SO_SNDBUF`/`SO_RCVBUF` (1 MB fallback), `tcpNoDelay`, `keepAlive`; TLS 1.3 AEAD `ConnectionSpec`; 1 MB I/O buffers; 4-stream parallel TCP striping (`PUT /v1/range`) for files > 10 MB when receiver advertises `parallelStreams`; max-3 backoff retry querying `GET /v1/resume`.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`: 2 MB socket buffers, `keepAlive`, 1 MB stream/download buffers, `PUT /v1/range` with `ByteBuffer.allocateDirect(1 MB)` positional `FileChannel.write()`, `GET /v1/resume` reporting contiguous verified offset, `TransferActivityChanged` event for receiver radio quiet, advertises `parallelStreams: true` / `maxStreams: 4`.
+   - `android/app/src/main/java/com/rohan/localshare/crypto/HashingModule.kt`: added `computeSha256(InputStream)` overload with 1 MB buffer.
+   - `src/engine/sendController.js`: passes `parallelAllowed` to `sendFileStream`; sends `POST /v1/cancel` only on explicit user cancellation so `.localshare.part` files survive transient P2P drops for resumption.
+   - `src/engine/nearbyController.js`: increased `BANDWIDTH_UPGRADE_WAIT_MS` from `2500` to `10000` so large files wait for Wi-Fi Direct/hotspot upgrade before starting.
+5. **Diagnostic Telemetry HUD**:
+   - `src/components/TelemetryHud.js` (new), `src/engine/providers.js`, `src/screens/SettingsScreen.js`, `src/screens/TransfersScreen.js`, `src/native/NativeBridge.js`, `src/native/NativeEvents.js`: toggleable HUD displaying discovery method, transport & band (MHz), PHY link speed (Mbps), live/avg MB/s, bound interface name, stream count, retry count, resume offset, and last disconnect reason.
+6. **Verification**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 190/190 tests passed.
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest --no-daemon`: `BUILD SUCCESSFUL` (1m 31s).
+   - Pending: release APK rebuild (`assembleRelease`) and physical 2-phone 5GHz speed / 1 GB locked-screen tests.
+
+### Entry 2026-12-30.8: Direct 5GHz Wi-Fi Auto-Upgrade, Resume Fix, 4s Heartbeat & Release APK Rebuild
+1. **Direct 5GHz Wi-Fi Transport Upgrade (Nearby → Wi-Fi Direct 5GHz + Parallel TCP)**:
+   - `src/engine/nearbyProtocol.js`: added validated `DIRECT_WIFI_REQ` (`directWifiReq`) and `DIRECT_WIFI_READY` (`directWifiReady`) control message types.
+   - `src/native/NearbyTransport.js`: wired `supportsDirectWifiUpgrade: true`, `startDirectWifiGroup()`, `connectDirectWifi()`, `releaseDirectWifi()`, and `removeDirectWifiGroup()`.
+   - `src/engine/receiveController.js`: added `registerOneTimeUpgradeToken(token, deviceId, ttlMs)` (device-scoped, single-use, 60s expiry) so UKEY2-approved direct Wi-Fi sessions upgrade without a duplicate approval dialog.
+   - `src/engine/nearbyController.js`: automatically attempts a 5GHz Wi-Fi Direct group upgrade for files >= 256 KB over the UKEY2 control channel, binds the client socket via `WifiNetworkSpecifier` + `LocalNetworkBinder`, runs transfers over `onDirectWifiUpgradeSend` (4-stream `/v1/range` + `/v1/stream`), cleanly releases/removes the temporary group in `finally`, and falls back seamlessly to Nearby with exact telemetry reason on failure/unavailability.
+   - `src/engine/LocalShareNode.js`: wired `onRegisterUpgradeToken`, `onDirectWifiUpgradeSend`, and `onTelemetry` callbacks into `NearbyController`; tightened live heartbeat from `10000` ms to `4000` ms (within 3–5s spec).
+2. **Parallel Resume Accounting & Cleanup**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`: reset `parallelRangeBytes` to contiguous `safeOffset` in `GET /v1/resume` (preventing >100% progress on retries), clamped `PUT /v1/range` emitted bytes to `declaredSize`, and cleared `streamDigests` / `parallelRangeBytes` / `parallelCompletedRanges` in `stopServer()`.
+3. **Tests**:
+   - `test/unit/nearbyProtocol.test.js`: added `directWifiReq`/`directWifiReady` encode/decode test.
+   - `test/unit/receiveController.test.js`: added single-use, device-scoped upgrade token security test.
+4. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 tests passed.
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m 17s).
+   - `app-arm64-v8a-release.apk`: `18.75 MB` (`A49AA2ED30BD61709C4F31D43655F55AB34D817B5095872B375E62E006569A16`).
+   - `app-armeabi-v7a-release.apk`: `17.58 MB` (`665A508197488629CE15CC43D66E3743ACD12104E5E7C112E51AC6E2594886B9`).
+   - `app-x86_64-release.apk`: `19.22 MB` (`4A3168708C98EBEB4C019A4EE1D468CF2A73EE10DEEFBA94EAFBB22652520376`).
+   - `app-universal-release.apk`: `38.49 MB` (`A0E6E080DD937014D29C28AD8D4B669BD46042A66AB3178B77DC4A90A9E56730`).
+   - Pending: physical 2-phone 5GHz speed & 1 GB locked-screen RF benchmark.
+
+### Entry 2026-12-30.9: Leak-Free Notification Lifecycle, Cancel Action & 18s Stall Watchdog
+1. **Centralized Notification Helper & Teardown**:
+   - `android/app/src/main/java/com/rohan/localshare/service/NotificationHelper.kt` (new): single source of truth for `TRANSFER_NOTIFICATION_ID` (`53319`), `TERMINAL_NOTIFICATION_ID` (`53320`), and tracked incoming-request IDs (`53400+...`); builds ongoing notifications with a working `Cancel` action `PendingIntent` (`FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT`); builds dismissible terminal summaries (`setOngoing(false)`, `setAutoCancel(true)`, `setProgress(0, 0, false)`); implements `cancelAllOrphaned()` for cold-start and `onTaskRemoved()` cleanup; tracks `lastTeardownStatus`.
+   - `android/app/src/main/java/com/rohan/localshare/service/TransferForegroundService.kt`: handles `ACTION_CANCEL_TRANSFER` (calls `TransferClientModule.cancelAllActive()`, emits `CancelTransferRequested`, runs `stopForeground(STOP_FOREGROUND_REMOVE)` + `cancel()` + `stopSelf()`); overrides `onTaskRemoved()` and `onTimeout()`; clears all tracked notifications in `onDestroy()`; guards `updateProgress()` on `isServiceRunning` so stopped services never re-post ongoing notifications; exposes `clearAllNotifications()`, `dismissRequestNotification()`, and `showTerminalNotification()`.
+   - `android/app/src/main/java/com/rohan/localshare/MainApplication.kt`: calls `NotificationHelper.cancelAllOrphaned()` in `onCreate()` when `!TransferForegroundService.isServiceRunning` to sweep ghost notifications left by crashes/OS kills.
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferServerModule.kt`: tracks incoming-request notifications in `NotificationHelper` and cancels them on accept, decline, timeout, and `cleanupSessionResources()`.
+2. **18-Second Stall Watchdog & Socket Abort**:
+   - `android/app/src/main/java/com/rohan/localshare/transfer/TransferClientModule.kt`: added companion `globalCancelFlags` + `activeCalls` registry (`cancelAllActive()` aborts in-flight OkHttp sockets in < 500ms); added 18-second stall watchdog monitoring `lastTransferProgressAt` across sequential and parallel uploads — cancels hung calls, emits `STALL_WATCHDOG_TIMEOUT (18s)` + `notificationStatus`, stops FGS, and posts a dismissible timeout notification.
+3. **JS Terminal Cleanup & Telemetry**:
+   - `src/native/NativeBridge.js`, `src/native/NativeEvents.js`, `src/engine/LocalShareNode.js`, `src/engine/providers.js`, `src/components/TelemetryHud.js`: removed permanent idle/scanning ongoing notification; wired `TRANSFER_COMPLETED`/`TRANSFER_FAILED` to `showTerminalNotification()` and `TRANSFER_CANCELLED` to `clearAllNotifications()`; wired `CancelTransferRequested` to cancel active LAN/Nearby sessions; added `Notification State` row to `TelemetryHud`.
+4. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 tests passed.
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m 7s).
+   - `app-arm64-v8a-release.apk`: `18.76 MB` (`6C578EFE57F5CF7727ABB680FD5BB8646DFEEDA0E2C3A9958FB4AC6594E82899`).
+   - `app-armeabi-v7a-release.apk`: `17.58 MB` (`626BE835190B16548C66CD0210582D7E012387D963C2D1AE71E9000A4BF47AA0`).
+   - `app-x86_64-release.apk`: `19.23 MB` (`6FAE450E28E4391D19EE53BE63708B5333F63D60A597EE656B4BBB89B24F13C4`).
+   - `app-universal-release.apk`: `38.50 MB` (`9C0F5BAC3F28143C218FDBFB7A9FCB6B592749296BD4F6F79F8288F7D4F2E249`).
+   - Pending: physical 2-phone 5GHz speed, 1 GB locked-screen, and notification cancel/kill checks.
+
+### Entry 2026-12-30.10: Progress Bar Visibility, True Speed Math, Concurrent SHA-256 & Live Alerts Metadata
+1. **Invisible Progress Bar Fill (`src/components/TransferTile.js`)**:
+   - Replaced the 250ms `Animated.timing` percentage-width interpolation (which was repeatedly cancelled every 150ms tick and collapsed visually on Android release builds) with a deterministic `width: \`${percent}%\`` (`minWidth: percent > 0 ? 8 : 0`) inside a `6px` rounded `flexDirection: 'row'` track with `accessibilityRole="progressbar"`.
+2. **Inflated Speed (`78 MB/s` spikes) & Extra End-of-File Hashing Delay (`TransferClientModule.kt`, `TransferServerModule.kt`)**:
+   - Replaced twitchy 150ms socket-buffer burst speed in `SendProgress` and `ReceiveProgress` with true elapsed average speed (`bytes * 1000 / totalElapsed`, gated on `>= 350ms` or `force`) so displayed MB/s and ETA match real wall-clock transfer duration; window burst rate remains in telemetry.
+   - Started SHA-256 hashing concurrently with the 4 parallel TCP streams (expanded `parallelExecutor` to `PARALLEL_STREAMS + 1 = 5` threads so hashing never starves an upload stream), eliminating the post-transfer second full-file read.
+3. **Android 16 Live Updates / OEM Live Alerts Metadata (`AndroidManifest.xml`, `NotificationHelper.kt`)**:
+   - Added `android.permission.POST_PROMOTED_NOTIFICATIONS` to `AndroidManifest.xml`.
+   - Bumped notification channel ID from `localshare_transfers_channel` (`IMPORTANCE_LOW`) to `localshare_transfers_live_v2` (silent `IMPORTANCE_DEFAULT`, no sound/vibration/badge, `VISIBILITY_PUBLIC`).
+   - Added `CATEGORY_PROGRESS`, `android.requestPromotedOngoing = true`, `android.shortCriticalText = "<percent>%"`, and safe reflection calls to API 36+ `setShortCriticalText()` / `setRequestPromotedOngoing()`.
+   - Note: On OxygenOS 15 (Android 15), the **Live Alerts → App alerts** list is gated by OnePlus's OEM allowlist; full third-party promoted ongoing capsule eligibility applies on Android 16 / OxygenOS 16+.
+4. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 tests passed.
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m 15s).
+   - `app-arm64-v8a-release.apk`: `18.76 MB` (`D3C69514A549B281D9D42112D1A4A75E67FC4B272E9484A54A24E847DC0A595C`).
+   - `app-armeabi-v7a-release.apk`: `17.58 MB` (`957425B35D08B22CA7920E333DBD5021E184E1E402F60C0D76D0885C9648593E`).
+   - `app-x86_64-release.apk`: `19.23 MB` (`55CA788F5F61D017628ECCD46305F18FDBAA773439620D686A48B8D38D14B75D`).
+   - `app-universal-release.apk`: `38.50 MB` (`24BC9489CAB66C103492979B4ED7CBA2D305B23C013F63E2245010510D8C0533`).
+
+### Entry 2026-12-30.11: Native Notification.Builder Live Alerts Capsule, Background Disconnect Fix & UI Lag Elimination
+1. **Dynamic Island / Live Alerts Capsule Not Showing (`NotificationHelper.kt`)**:
+   - Root cause: reflection was called on `androidx.core.app.NotificationCompat.Builder` (1.12.0), which lacks Android 16 API 36 methods, `setSilent(true)` suppressed promotion on some OEM ROMs, and indeterminate progress was passed when `progress == -1`.
+   - Fix: switched API 26+ transfer notification builder to `android.app.Notification.Builder(context, CHANNEL_ID)` directly, bumped silent `IMPORTANCE_DEFAULT` channel to `localshare_transfers_live_v3`, removed `setSilent(true)`, clamped progress determinately (`0..100`), kept `shortCriticalText` `<= 7` chars (`"<n>%"`), invoked `setShortCriticalText()`, `setRequestPromotedOngoing(true)`, and `Notification.ProgressStyle` safely via reflection, and logged `hasPromotableCharacteristics()`.
+2. **Disconnects When Switching to Another App (`LocalShareNode.js`, `desktop/engine/desktop-node.js`)**:
+   - Root cause: 4s heartbeat kept incrementing `missed` when `AppState.currentState !== 'active'`, dropping the live link after ~12s while the OS throttled background JS timers/`fetch()`.
+   - Fix: pause heartbeat disconnect counting while backgrounded (`AppState.currentState !== 'active'`), raise foreground tolerance from 3 to 6 misses (`24s` active grace), and raise desktop `missedPings` tolerance from 3 to 6 (`~30s`).
+3. **App Lag & Stutter (`LocalNetworkBinder.kt`, `providers.js`, `TransferTile.js`, `PeerCard.js`, `TransfersScreen.js`, `LocalShareNode.js`)**:
+   - Cached `WifiTelemetry` (`WifiInfo` + `NetworkInterface.getNetworkInterfaces()`) for 2000ms in `LocalNetworkBinder.kt` to stop netlink syscall storms on upload threads.
+   - Gated `TRANSFER_TELEMETRY_UPDATED` state updates in `providers.js` behind `telemetryHudEnabledRef` (0 root re-renders when HUD is closed; 500ms throttle when open) and throttled `TRANSFER_PROGRESS` React updates to 250ms.
+   - Wrapped `TransferTile` and `PeerCard` in `React.memo`.
+   - Memoized filter counts (`transferCounts`) and added FlatList windowing props (`removeClippedSubviews`, `initialNumToRender={10}`, `maxToRenderPerBatch={8}`, `windowSize={7}`) in `TransfersScreen.js`.
+   - Throttled `_updateProgressNotification()` IPC updates to `>= 450ms` or `>= 3%` delta (preserving `-1` contract for unknown total size in JS while native clamps `-1` → `0`) and added 20ms yields + background break inside `scanSubnet()` batch loop.
+4. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites passed after restoring `-1` unknown-size contract (re-verified `notificationProgress.test.js` 3/3).
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest --no-daemon`: `BUILD SUCCESSFUL`.
+   - `.\android\gradlew.bat -p android :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m 22s).
+   - `app-arm64-v8a-release.apk`: `18.76 MB` (`5B5E5B658BDD44B0D19C1CCE0D709C13E8CC0CA1F571BDFB520F57E63FA7FCB6`).
+   - `app-armeabi-v7a-release.apk`: `17.58 MB` (`13B8CC3336757BB3064401D3A0FC8C58A0DA16711EE15AAF0646939FB8F49F3A`).
+   - `app-x86_64-release.apk`: `19.23 MB` (`E074CFBD5E730E8AEE9EB2E7348A289281CA46E98C040B4FA92A46BE8BA57841`).
+   - `app-universal-release.apk`: `38.50 MB` (`88E81360E403EFB6D84B5B206671D02D1A33C35982FCCA60EC5DB7B4576787E7`).
+
+### Entry 2026-12-30.12: Dual-Layer Dynamic Island & Typed Android 16 Live Updates
+1. **SDK Scoping & Build Fix (`android/build.gradle`, `android/app/build.gradle`, `android/gradle.properties`)**:
+   - Initially set `rootProject.ext.compileSdkVersion = 36`, which failed `:expo-modules-core:compileDebugKotlin` (`PermissionsService.kt:166`) because `android-36` changed `PackageInfo.requestedPermissions` nullability in Expo 51 (`expo-modules-core:1.12.26`).
+   - Reverted `rootProject.ext.compileSdkVersion` to `34` (`buildToolsVersion = "34.0.0"`, `targetSdkVersion = 35`) and scoped `compileSdkVersion 36` / `buildToolsVersion "36.0.0"` specifically to `:app` so all third-party libraries compile cleanly with zero `node_modules` patches while `:app` uses typed Android 16 APIs. Added `android.suppressUnsupportedCompileSdk=36` in `android/gradle.properties`.
+   - Retained `androidx.core:core-ktx:1.12.0` for AGP `8.3.2` compatibility (typed native `android.app.Notification.Builder` + `Notification.ProgressStyle` used directly on API 36+).
+2. **Part A — Strict Android 16 Live Updates (`NotificationHelper.kt`, `ic_stat_localshare.xml`, `AndroidManifest.xml`)**:
+   - Added monochrome `#FFFFFF` 24dp vector drawable `android/app/src/main/res/drawable/ic_stat_localshare.xml` replacing `android.R.drawable.stat_sys_download`.
+   - Rewrote `NotificationHelper.kt` with zero reflection and zero empty `catch` blocks (`recordError()` persists `lastError` + logs via `Log.e`).
+   - Configured strict promotable ongoing compliance on `localshare_transfers_live_v3` (`IMPORTANCE_DEFAULT`, no sound/vibration): `setColorized(false)`, `setGroupSummary(false)`, `setShowWhen(false)`, `setOngoing(true)`, `setOnlyAlertOnce(true)`, `addExtras("android.requestPromotedOngoing" = true)` (since `setRequestPromotedOngoing(boolean)` requires API 36.1), typed API 36 `Notification.ProgressStyle` with `Segment(100)` colored `#3B82F6` + `setShortCriticalText("$clamped%")` without conflicting legacy `setProgress()`.
+   - Added `canPostPromotedNotifications()`, `isTransferNotificationActuallyPromoted()` (`FLAG_PROMOTED_ONGOING`), `lastHasPromotableCharacteristics`, and `openLiveUpdatesSettings()` (`ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS` with fallback to `ACTION_APP_NOTIFICATION_SETTINGS`).
+3. **Part B — Universal WindowManager Dynamic Island Overlay (`DynamicIslandOverlayManager.kt`, `TransferForegroundService.kt`)**:
+   - Added `SYSTEM_ALERT_WINDOW` permission in `AndroidManifest.xml`.
+   - Created `DynamicIslandOverlayManager.kt` using pure Android Views (no Jetpack Compose) with `TYPE_APPLICATION_OVERLAY`/`TYPE_PHONE`, `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_WATCH_OUTSIDE_TOUCH | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`, `PixelFormat.TRANSLUCENT`, `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`, and cutout-aware `calculateCutoutTopMarginPx()`.
+   - Implemented OLED black collapsed punch-hole pill (`#000000`, `1dp` `#26FFFFFF` stroke, `164dp` minWidth), tap-to-expand card (`90%` width, `28dp` corners, `Open` + `Cancel` pills, 220ms `TransitionSet`, outside-tap & 6s auto-collapse), 2s terminal morph (`Done`/`Failed`) preserved safely across `TransferForegroundService.onDestroy()` via `pendingTerminalOverlay` callback and cleared immediately on cancel/`onTaskRemoved`/`onTimeout`/`clearAllNotifications`, 100ms/1% throttle, and main-thread `Handler`.
+   - Added persisted `dynamicIslandMode` (`auto` | `always_overlay` | `off`) in `TransferForegroundService.kt` (`localshare_island_prefs`) and exposed `canDrawOverlays`, `requestOverlayPermission`, `openLiveUpdatesSettings`, `setDynamicIslandMode`, `getDynamicIslandMode`, and `getLiveUpdateDiagnostics`.
+4. **JS Bridge, Settings UI & Diagnostics (`NativeBridge.js`, `providers.js`, `SettingsScreen.js`, `TelemetryHud.js`, `TransfersScreen.js`)**:
+   - Wired native methods in `src/native/NativeBridge.js` and hydrated/exposed `dynamicIslandMode`, `liveUpdateDiagnostics`, `setDynamicIslandMode`, `openLiveUpdatesSettings`, and `requestOverlayPermission` in `src/engine/providers.js`.
+   - Added **Dynamic Island & Live Alerts** controls in `src/screens/SettingsScreen.js` (`Auto` / `Always Overlay` / `Off`, OS Live Updates settings shortcut, Overlay permission toggle).
+   - Added `liveUpdateDiagnostics` prop (with JSDoc typing) to `src/components/TelemetryHud.js` and wired it from `useLocalShare()` in `src/screens/TransfersScreen.js` to display `Island Mode / SDK`, `OS Promo (Perm / Char / Live)`, `Overlay Permission`, and `Last Notification / Overlay Error`.
+5. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors, after adding `@param {object} [props.liveUpdateDiagnostics]` JSDoc in `TelemetryHud.js`).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 tests passed.
+   - `npm run test:integration`: 9/9 suites, 82/82 tests passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest --no-daemon`: `BUILD SUCCESSFUL` (1m 42s).
+   - `.\android\gradlew.bat -p android :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m 27s, includes `lintVitalRelease`).
+   - Static check on `NotificationHelper.kt` & `DynamicIslandOverlayManager.kt`: 0 reflection calls (`getMethod`/`Class.forName`), 0 empty `catch` blocks.
+   - `app-arm64-v8a-release.apk`: `18.78 MB` (`73B051F1D3C766A5CE399E3D7C6FC0D0AC00D8148352FD15E800117E5EAF5BE1`).
+   - `app-armeabi-v7a-release.apk`: `17.6 MB` (`5B600AB1CD2E690F70112B5EF7302874CE4663B28F6201EC57AB92DF596D67B6`).
+   - `app-x86_64-release.apk`: `19.24 MB` (`7235DDB314B53D2509D92A4A9F73DE9B019C1B917EFEBD00F4BFFDE2373E127E`).
+   - `app-universal-release.apk`: `38.52 MB` (`1477558DF3C1615D61AA837CCC97614966CD748DE0A39BDC3878C3CEDC4E8087`).
+   - Pending: physical on-device test for punch-hole cutout alignment, OS Live Updates `FLAG_PROMOTED_ONGOING`, overlay expand/outside-tap/Open/Cancel, and 2s terminal morph.
+
+
+### Entry 2026-12-30.13: Camera-Cutout Dynamic Bar, First-Install Permissions, Normal Window Bounds & Background Keep-Alive
+1. **Normal Window Sizing on Android 15–17 (`MainActivity.kt`, `styles.xml`)**:
+   - Added `ViewCompat.setOnApplyWindowInsetsListener` on `android.R.id.content` applying `systemBars() | displayCutout() | ime()` padding and returning `WindowInsetsCompat.CONSUMED` so React Native screens stay cleanly below the status bar/camera cutout and above the navigation bar without double-padding.
+   - Added `android:navigationBarColor` and `android:windowOptOutEdgeToEdgeEnforcement="true"` in `styles.xml` for API 35 compatibility.
+2. **True Camera-Cutout Split-Pill Dynamic Bar & Accurate Live Alerts (`DynamicIslandOverlayManager.kt`, `NotificationHelper.kt`, `TransferClientModule.kt`, `TransferServerModule.kt`, `LocalShareNode.js`, `providers.js`)**:
+   - Rebuilt `DynamicIslandOverlayManager.kt` into a split pitch-black pill anchored around `DisplayCutout.boundingRects` using `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`: left wing (tinted transfer icon + tabular `%`), dynamically sized center camera gap, right wing (custom Canvas `CircularProgressRingView`).
+   - Upgraded expanded state (`OvershootInterpolator`, `92%` width, cutout top clearance) with squircle icon badge, filename, transferred/total subtitle, animated 4-bar `TransferWaveformView`, live speed, pixel-accurate gradient `SmoothProgressBarView` with `%` + ETA, and `Open App` / `Cancel` pills.
+   - Updated `NotificationHelper.kt` API 36 `Notification.ProgressStyle` to use two explicit positive-length segments (filled accent + remaining muted track) with `setStyledByProgress(false)` and `setProgress(clamped)`.
+   - Tightened native progress emit cadence (`250ms` -> `120ms`) and notification/overlay IPC cadence (`450ms/3%` -> `120ms/1%`) with rich `updateProgressRich` (`fileName`, `detailText`, `speedText`, `etaText`) and periodic `getLiveUpdateDiagnostics()` refresh in `providers.js`.
+3. **First-Install Permissions Onboarding (`AndroidManifest.xml`, `TransferForegroundService.kt`, `NativeBridge.js`, `permissions.js`, `PermissionsScreen.js`, `App.js`, `AppNavigator.js`, `SettingsScreen.js`)**:
+   - Added `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` and native `isIgnoringBatteryOptimizations()` / `requestIgnoreBatteryOptimizations()`.
+   - Added `getPermissionStatusSummary()` reading real OS states across Notifications, Live Alerts, Dynamic Bar Overlay, Battery Unrestricted, Nearby Wi-Fi, Bluetooth, All Files, and Location Service.
+   - Routed first-time installs in `App.js` / `AppNavigator.js` directly to `PermissionsScreen` (persisting `@localshare:onboarding_done`), auto-prompting runtime permissions once on open, refreshing live statuses on `AppState` `'active'`, and added a **Permissions & First-Time Setup** link in `SettingsScreen.js`.
+4. **Background Live Connection Keep-Alive & Auto-Restore (`NotificationHelper.kt`, `TransferForegroundService.kt`, `LocalShareNode.js`, `transfer-gateway.js`, `desktop/engine/desktop-node.js`)**:
+   - Added silent `IMPORTANCE_MIN` keep-alive FGS channel (`localshare_livelink_silent_v1`, `ACTION_KEEPALIVE_START`/`STOP`) with `WifiLock` active whenever paired to a peer so Android/OxygenOS does not freeze port `53318` when switching to another app; active transfers upgrade seamlessly and return to keep-alive when finished.
+   - Added `onLivePingRestore` on PC `TransferGateway` (`/v1/live/ping`) returning `connected: Boolean(this.connectedPeer)` and raised PC ping-timeout grace (`6` -> `12` x 10s = 2 min).
+   - Updated mobile `_pingConnectedPeer()` to automatically re-sync via `connectToPeer()` if PC reports `connected: false` (zero manual disconnect/reconnect needed) and retry `lastConnectedPeer` on `AppState` `'active'`.
+5. **Verification & Rebuilt Artifacts**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 passed.
+   - `npm run test:integration -- --runInBand`: 9/9 suites, 82/82 passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (3m).
+   - `node ./scripts/build_desktop.js` + `node ./scripts/build_installer.js`: exit 0.
+   - `app-arm64-v8a-release.apk`: `18.79 MB` (`5943E8A6B082663FE058E8D9DB072615B320B27D9059D29F00736DE715241620`).
+   - `app-armeabi-v7a-release.apk`: `17.61 MB` (`8B364086DC0E29F02C1780610D2687E69B783208A986CD1F37B5A6414735B4BB`).
+   - `app-x86_64-release.apk`: `19.25 MB` (`B6460BE061EE5B586F45132EA6FF2DB348872F9F78B814F05A7849AAA0A1D836`).
+   - `app-universal-release.apk`: `38.53 MB` (`4F138DA0899814688E2D1875A03E777BBF46288F1988F8D74CE492347D453F6C`).
+   - `dist/LocalShare-win32-x64/LocalShare.exe`: `168.84 MB` (`103D36AC7BF18207B7B09AEE67BC63E3D059A6EF9A96F24FBC55EFA298486516`).
+   - `dist/LocalShare-Setup-1.2.84.exe`: `103.79 MB` (`13C98BA62A53FF8339327732DE8E0BC6B55C7EDAB22B877E4605326205A2842B`).
+
+
+### Entry 2026-12-30.14: Offline Discovery Reliability & Wi-Fi Direct Upgrade Fix (40–70 KB/s Bluetooth Root Cause)
+1. **Root Causes Found**:
+   - `NearbyModule.kt` used `Strategy.P2P_CLUSTER`, which in Google Nearby Connections strictly **forbids** Wi-Fi Direct and Wi-Fi Hotspot bandwidth upgrades (forcing transfers to stay on Bluetooth at ~40–70 KB/s).
+   - `LocalShareNode.js` ran standalone low-latency `BleDiscoveryModule` advertising & scanning concurrently with Google Nearby Connections, starving the BLE radio and degrading offline peer discovery.
+   - `NearbyController.js` launched our custom `WifiP2pManager.createGroup()` immediately after `ANSWER`, colliding with Nearby's own Wi-Fi Direct/SoftAP upgrade.
+   - `WifiDirectModule.kt` gave up polling `requestGroupInfo()` after 600ms and resolved `WifiNetworkSpecifier.onAvailable()` before DHCP assigned an IPv4 address.
+   - `sendController.js` sent plaintext `/v1/session` via JS `fetch()` instead of `NativeBridge.sendSessionRequest()` (`BoundSocket`), allowing Android to route local P2P handshakes onto cellular data.
+2. **Fixes Applied**:
+   - `android/app/src/main/java/com/rohan/localshare/nearby/NearbyModule.kt`: switched `STRATEGY` from `P2P_CLUSTER` to `P2P_POINT_TO_POINT` (keeps `setDisruptiveUpgrade(true)` + `setLowPower(false)`) and added a 30s idle discovery watchdog.
+   - `src/engine/LocalShareNode.js`: stopped standalone `BleDiscoveryModule` advertising/scanning when Nearby is supported & enabled (both on `startDiscovery()` and `_exitTransferRadioQuiet()`).
+   - `src/engine/nearbyController.js`: waits for Nearby's zero-popup `HIGH` Wi-Fi Direct/SoftAP upgrade first for files >= 256 KB; uses the custom 5GHz `WifiDirectModule` group + 4-stream parallel TCP path only if Nearby fails to upgrade to `HIGH`.
+   - `android/app/src/main/java/com/rohan/localshare/discovery/WifiDirectModule.kt`: polls `requestGroupInfo()` every 250ms up to 6s (plus `requestConnectionInfo()` for exact GO IP) and polls `LinkProperties` for an IPv4 address every 200ms up to 5s inside `connectToLocalWifi()`.
+   - `src/engine/sendController.js`: always routes `/v1/session` through `NativeBridge.sendSessionRequest()` on Android (`BoundSocket` even for plaintext HTTP) with 4x 500ms retry backoff on transient connect errors.
+3. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 22/22 suites, 192/192 passed.
+   - `npm run test:integration -- --runInBand`: 9/9 suites, 82/82 passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (4m 56s).
+   - `app-arm64-v8a-release.apk`: `18.79 MB` (`F725385F262044CE2BC0635FAA759C9DB91E81E0EE4510E59FD4E0FEB9911396`).
+   - `app-armeabi-v7a-release.apk`: `17.61 MB` (`F86376D80549722F1F683B12D210E3917E4AB3352C4B79B1A5608E808C2916DA`).
+   - `app-x86_64-release.apk`: `19.26 MB` (`7455F559177C7BCCB9BFD09707C86B4BAF5D905C91A6CC08C33495FBD3CCD7B0`).
+   - `app-universal-release.apk`: `38.53 MB` (`06D5CC8A592C4F6CC64D8D5EECE18A60CDFB635E681866FE41186F0AAE042C72`).
+
+
+### Entry 2026-12-30.15: Fix BLE/Nearby Startup Race, Add LocalOnlyHotspot Primary Upgrade & Live Transport Feedback
+1. **Root Causes Found**:
+   - `DevicesScreen` triggered `startDiscovery()` before `LocalShareNode._initNearby()` completed (`nearbySupported` still `false`), so standalone `BleDiscoveryModule` started fighting Google Nearby Connections on the BLE radio and `_startNearby()` never stopped it.
+   - Raw `WifiP2pManager.createGroup()` (`DIRECT-xx-`) fails silently on many Android 10–17 OEM ROMs; `LocalHotspot` (`LocalOnlyHotspot` 5GHz WPA2 SoftAP) already existed in the repo but wasn't wired into the phone-to-phone offline upgrade path.
+   - `EphemeralCertModule.createServerSocket()` bound immediately without `reuseAddress = true`, and `NearbyController` gave no live UI feedback showing which transport succeeded or why an upgrade fell back to Bluetooth.
+2. **Fixes Applied**:
+   - `src/engine/LocalShareNode.js`: always stops standalone `BleDiscoveryModule` scanning/advertising inside `_startNearby()` before starting Nearby.
+   - `android/app/src/main/java/com/rohan/localshare/discovery/WifiDirectModule.kt`: added `startFastHotspotOrDirect()` preferring `LocalHotspot` (`LocalOnlyHotspot` 5GHz SoftAP) with automatic fallback to `WifiP2pManager.startGroup5Ghz()`, increased `WifiNetworkSpecifier` request timeout to `30s`, and cleaned up hotspot state in `removeGroup()` / `invalidate()`.
+   - `src/native/NativeBridge.js`: prefers `startFastHotspotOrDirect()` inside `p2pStartGroup5Ghz()`.
+   - `android/app/src/main/java/com/rohan/localshare/crypto/EphemeralCertModule.kt`: sets `reuseAddress = true` before binding the TLS server socket.
+   - `android/app/src/main/java/com/rohan/localshare/nearby/NearbyModule.kt`: logs `onBandwidthChanged` transitions (`HIGH` / `MEDIUM` / `LOW`).
+   - `src/engine/nearbyController.js`, `src/engine/nearbyProtocol.js`, `src/engine/providers.js`: reduced Nearby `HIGH` wait to `5s`, added `transportLabel` field to `directWifiReady`, raised `DIRECT_WIFI_UPGRADE_TIMEOUT_MS` to `25s`, and emitted `NEARBY_TRANSPORT_STATUS` toast feedback (updated `test/unit/nearbyProtocol.test.js` for the added `transportLabel` field).
+3. **Verification & Rebuilt Release APKs**:
+   - `npm run type-check`: exit 0 (0 errors).
+   - `npm run lint`: exit 0 (0 warnings, 0 errors).
+   - `npm test -- --runInBand`: 21/22 passed initially (only `nearbyProtocol.test.js` missed new `transportLabel` field); updated test and re-ran `test/unit/nearbyProtocol.test.js` (**13/13 passed**).
+   - `npm run test:integration -- --runInBand`: 9/9 suites, 82/82 passed.
+   - `.\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleRelease --no-daemon`: `BUILD SUCCESSFUL` (5m 1s).
+   - `app-arm64-v8a-release.apk`: `18.79 MB` (`E96A85309510F7D031B0A4AE3D055EF6A0B2B3A343F3CBEF95DCA0BF2DC79235`).
+   - `app-armeabi-v7a-release.apk`: `17.61 MB` (`98F690668558FFF24936FB93D1BEDB84A400622A75A44EDD3A674DF4BD7E0B51`).
+   - `app-x86_64-release.apk`: `19.26 MB` (`B632B04504ABBD5A48ED62175E2A1702B738E3285408894A5B4577FF285594A8`).
+   - `app-universal-release.apk`: `38.53 MB` (`591CEF0BF18F13C4441EA95DCA72F0B3B05C966672F64767C734506904269F2C`).

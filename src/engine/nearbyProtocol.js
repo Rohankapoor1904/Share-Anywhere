@@ -27,6 +27,8 @@ export const NearbyMessageType = {
   HELLO: 'hello',
   OFFER: 'offer',
   ANSWER: 'answer',
+  DIRECT_WIFI_REQ: 'directWifiReq',
+  DIRECT_WIFI_READY: 'directWifiReady',
   FILE_START: 'fileStart',
   FILE_DONE: 'fileDone',
   ACK: 'ack',
@@ -195,6 +197,31 @@ export function validateControl(msg) {
         accepted: requireBoolean(msg.accepted, 'accepted'),
         reason: optionalText(msg.reason, 'reason')
       };
+    case NearbyMessageType.DIRECT_WIFI_REQ:
+      return {
+        t: type,
+        sessionId: requireId(msg.sessionId, 'sessionId')
+      };
+    case NearbyMessageType.DIRECT_WIFI_READY: {
+      const ok = requireBoolean(msg.ok, 'ok');
+      const port = typeof msg.port === 'number' && Number.isInteger(msg.port) ? msg.port : 0;
+      const securePort = typeof msg.securePort === 'number' && Number.isInteger(msg.securePort) ? msg.securePort : 0;
+      return {
+        t: type,
+        sessionId: requireId(msg.sessionId, 'sessionId'),
+        ok,
+        networkName: optionalText(msg.networkName, 'networkName'),
+        passphrase: optionalText(msg.passphrase, 'passphrase'),
+        groupOwnerIp: optionalText(msg.groupOwnerIp, 'groupOwnerIp'),
+        port,
+        securePort,
+        fingerprint: optionalText(msg.fingerprint, 'fingerprint'),
+        band: optionalText(msg.band, 'band'),
+        transportLabel: optionalText(msg.transportLabel, 'transportLabel'),
+        upgradeToken: optionalText(msg.upgradeToken, 'upgradeToken'),
+        reason: optionalText(msg.reason, 'reason')
+      };
+    }
     case NearbyMessageType.FILE_START:
       if (typeof msg.payloadId !== 'string' || !PAYLOAD_ID.test(msg.payloadId)) {
         throw new ProtocolError('Nearby fileStart has an invalid payload id');

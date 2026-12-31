@@ -47,11 +47,73 @@ export class ReceiveController {
     this.incomingSessions = new Map();
     /** @type {Map<string, object>} */
     this.pendingApprovals = new Map();
+    /** Retry-safe tokens authorizing direct 5GHz Wi-Fi upgrade sessions already approved via Nearby UKEY2. */
+    /** @type {Map<string, { deviceId: string, expiresAt: number, sessionIds: Set<string> }>} */
+    this.upgradeTokens = new Map();
+    /** @type {number[]} */
+    this._invalidUpgradeTokenAttempts = [];
     this.pruneTimer = setInterval(
       () => this.pruneExpiredSessions(),
       Math.min(60000, Math.max(1000, this.sessionTtlMs))
     );
     if (this.pruneTimer.unref) this.pruneTimer.unref();
+  }
+
+  /**
+   * Register a retry-safe upgrade token issued to a Nearby peer after the user approved
+   * the transfer over UKEY2, allowing the upgraded direct 5GHz Wi-Fi session (and transient
+   * handshake retries) to start without showing a duplicate approval prompt.
+   * @param {string} token
+   * @param {string} deviceId
+   * @param {number} [ttlMs=180000]
+   */
+  registerOneTimeUpgradeToken(token, deviceId, ttlMs = 180000) {
+    if (!token || !deviceId) return;
+    this.upgradeTokens.set(String(token), {
+      deviceId: String(deviceId),
+      expiresAt: Date.now() + Math.max(5000, ttlMs),
+      sessionIds: new Set()
+    });
+  }
+
+  _consumeUpgradeToken(token, deviceId, sessionId = '') {
+    if (!token || !deviceId) return false;
+    const now = Date.now();
+    this._invalidUpgradeTokenAttempts = this._invalidUpgradeTokenAttempts.filter((t) => now - t < 60000);
+    if (this._invalidUpgradeTokenAttempts.length >= 20) return false;
+
+    const key = String(token);
+    const entry = this.upgradeTokens.get(key);
+    if (!entry) {
+      return false;
+    }
+    if (now > entry.expiresAt) {
+      this.upgradeTokens.delete(key);
+      return false;
+    }
+    if (entry.deviceId !== String(deviceId)) {
+      // Never delete a legitimate device's token on a spoofed/mismatched attempt.
+      this._invalidUpgradeTokenAttempts.push(now);
+      logger.warn(`Rejected mismatched upgrade token attempt from ${deviceId}`);
+      return false;
+    }
+    if (sessionId) {
+      entry.sessionIds.add(String(sessionId));
+    }
+    return true;
+  }
+
+  _releaseUpgradeTokensForSession(sessionId) {
+    if (!sessionId) return;
+    const sid = String(sessionId);
+    for (const [token, entry] of [...this.upgradeTokens.entries()]) {
+      if (entry.sessionIds && entry.sessionIds.has(sid)) {
+        entry.sessionIds.delete(sid);
+        if (entry.sessionIds.size === 0) {
+          this.upgradeTokens.delete(token);
+        }
+      }
+    }
   }
 
   /**
@@ -67,11 +129,14 @@ export class ReceiveController {
     }
 
     const sender = sessionReq.sender;
-    const result = await this.pairing.evaluate(
-      sender.deviceId,
-      sender.fingerprint,
-      sessionReq.pin
-    );
+    const upgradedViaToken = this._consumeUpgradeToken(sessionReq.pin, sender.deviceId, sessionReq.sessionId);
+    const result = upgradedViaToken
+      ? { action: 'accept', reason: undefined }
+      : await this.pairing.evaluate(
+        sender.deviceId,
+        sender.fingerprint,
+        sessionReq.pin
+      );
 
     // User approval gate: the native server is blocking on respondToSession().
     // Honor PairingEngine decisions strictly (never let autoAcceptAll bypass
@@ -214,6 +279,7 @@ export class ReceiveController {
     }
     if (sessionDone) {
       this.incomingSessions.delete(sessionId);
+      this._releaseUpgradeTokensForSession(sessionId);
     } else if (session) {
       session.lastActivityAt = Date.now();
     }
@@ -242,6 +308,7 @@ export class ReceiveController {
    */
   handleTransferFailed(sessionId, errorMessage) {
     this.incomingSessions.delete(sessionId);
+    this._releaseUpgradeTokensForSession(sessionId);
     this.events.emit(EngineEventType.TRANSFER_FAILED, {
       sessionId,
       errorMessage,
@@ -256,10 +323,17 @@ export class ReceiveController {
    */
   pruneExpiredSessions(now = Date.now()) {
     let removed = 0;
+    for (const [token, entry] of [...this.upgradeTokens.entries()]) {
+      if (now > entry.expiresAt) {
+        this.upgradeTokens.delete(token);
+      }
+    }
+    this._invalidUpgradeTokenAttempts = this._invalidUpgradeTokenAttempts.filter((t) => now - t < 60000);
     for (const [sessionId, session] of [...this.incomingSessions]) {
       const lastActivity = Number(session.lastActivityAt || session.receivedAt) || 0;
       if (lastActivity > 0 && now - lastActivity > this.sessionTtlMs) {
         this.incomingSessions.delete(sessionId);
+        this._releaseUpgradeTokensForSession(sessionId);
         this.events.emit(EngineEventType.TRANSFER_FAILED, {
           sessionId,
           errorMessage: 'Session expired',
@@ -279,6 +353,7 @@ export class ReceiveController {
     }
     this.incomingSessions.clear();
     this.pendingApprovals.clear();
+    this.upgradeTokens.clear();
   }
 }
 

@@ -2,7 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { NearbyController, NEARBY_AUTH_EVENT } = require('../../src/engine/nearbyController');
+const { NearbyController, NEARBY_AUTH_EVENT, DIRECT_WIFI_UPGRADE_FAILED_EVENT } = require('../../src/engine/nearbyController');
 const { EngineEventEmitter, EngineEventType } = require('../../src/engine/EngineEvents');
 const { TrustStore, InMemoryTrustPersistence } = require('../../src/engine/trustStore');
 const { PairingEngine } = require('../../src/engine/pairing');
@@ -11,7 +11,8 @@ const { encodeControl } = require('../../src/engine/nearbyProtocol');
 const {
   PairingRejectedError,
   TransferCancelledError,
-  IntegrityCheckFailedError
+  IntegrityCheckFailedError,
+  DirectWifiUpgradeFailedError
 } = require('../../src/utils/errors');
 const { createLoopbackLink, sha256File } = require('../helpers/nearbyLoopback');
 
@@ -233,5 +234,308 @@ describe('NearbyController end-to-end over a loopback link (real files, real SHA
       phoneA.controller.send({ deviceId: 'ghost', endpointId: 'EP-Z', transport: 'nearby' }, [writeSource('x.bin', 10)])
     ).rejects.toThrow('no longer in range');
     expect(phoneA.of(EngineEventType.TRANSFER_FAILED)).toHaveLength(1);
+  });
+});
+
+describe('NearbyController Wi-Fi upgrade handover & guardrails', () => {
+  test('bandwidth wait uses remaining time from connectedAt and succeeds when HIGH arrives within 12s', async () => {
+    const events = new EngineEventEmitter();
+    const trustStore = new TrustStore(new InMemoryTrustPersistence());
+    const pairing = new PairingEngine(trustStore, { autoAcceptAll: true });
+    const controller = new NearbyController({
+      events,
+      pairing,
+      trustStore,
+      selfDevice: new DeviceInfo({ deviceId: 's', displayName: 'S', platform: 'android' }),
+      transport: {
+        supportsBandwidthUpgrade: true,
+        subscribe: () => () => {}
+      }
+    });
+    const ep = {
+      endpointId: 'EP-1',
+      deviceId: 'd1',
+      bandwidthQuality: 'LOW',
+      connectedAt: Date.now() - 4000, // 8s remaining in 12s window
+      upgradeWaiter: null
+    };
+    const session = { waiters: new Set() };
+    const waitPromise = controller._waitForBandwidthUpgrade(ep, session);
+    setTimeout(() => {
+      controller.endpoints.set('EP-1', ep);
+      controller._onBandwidthChanged({ endpointId: 'EP-1', quality: 'HIGH' });
+    }, 30);
+    await waitPromise;
+    expect(ep.bandwidthQuality).toBe('HIGH');
+
+    // Once past 12s from connectedAt, wait returns immediately.
+    ep.bandwidthQuality = 'LOW';
+    ep.connectedAt = Date.now() - 13000;
+    const t0 = Date.now();
+    await controller._waitForBandwidthUpgrade(ep, session);
+    expect(Date.now() - t0).toBeLessThan(100);
+  });
+
+  test('_sendOneFile does not perform a duplicate bandwidth wait', async () => {
+    const events = new EngineEventEmitter();
+    const trustStore = new TrustStore(new InMemoryTrustPersistence());
+    const pairing = new PairingEngine(trustStore, { autoAcceptAll: true });
+    const waitCalls = [];
+    const controller = new NearbyController({
+      events,
+      pairing,
+      trustStore,
+      selfDevice: new DeviceInfo({ deviceId: 's', displayName: 'S', platform: 'android' }),
+      transport: {
+        supportsBandwidthUpgrade: true,
+        prepareFile: async () => ({ payloadId: '101', totalBytes: 512 * 1024 }),
+        sendControl: async () => true,
+        sendPreparedFile: async () => true,
+        subscribe: () => () => {}
+      }
+    });
+    controller.endpoints.set('EP-1', { endpointId: 'EP-1', bandwidthQuality: 'LOW', connectedAt: Date.now(), upgradeWaiter: null });
+    controller._waitForBandwidthUpgrade = async () => { waitCalls.push(1); };
+
+    const session = { sessionId: 's1', endpointId: 'EP-1', waiters: new Set(), ackWaiters: new Map(), cancelledBy: '' };
+    const desc = { fileId: 'f1', fileName: 'big.bin', fileSize: 512 * 1024, sha256: 'a'.repeat(64) };
+
+    const sendPromise = controller._sendOneFile(session, desc, '/tmp/big.bin');
+    setTimeout(() => {
+      controller._onPayloadProgress({ payloadId: '101', bytesTransferred: desc.fileSize, totalBytes: desc.fileSize, speed: 1000, status: 'success', direction: 'send' });
+      setTimeout(() => {
+        const waiter = session.ackWaiters.get('f1');
+        if (waiter) waiter.resolve({ ok: true });
+      }, 10);
+    }, 10);
+    await sendPromise;
+    expect(waitCalls).toHaveLength(0);
+  });
+
+  test('custom direct Wi-Fi upgrade disconnects Nearby BEFORE connectDirectWifi and toggles active state', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-upgrade-'));
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const srcDir = path.join(root, 'src');
+    [dirA, dirB, srcDir].forEach((d) => fs.mkdirSync(d));
+    const srcFile = path.join(srcDir, 'movie.mp4');
+    fs.writeFileSync(srcFile, crypto.randomBytes(3 * 1024 * 1024));
+
+    const order = [];
+    const link = createLoopbackLink(dirA, dirB);
+    link.a.supportsDirectWifiUpgrade = true;
+    link.b.supportsDirectWifiUpgrade = true;
+    link.a.supportsBandwidthUpgrade = false;
+    link.b.supportsBandwidthUpgrade = false;
+
+    const origDisconnect = link.a.disconnect.bind(link.a);
+    link.a.disconnect = async (id) => {
+      order.push('nearby_disconnect');
+      return origDisconnect(id);
+    };
+    link.a.setTransferOrUpgradeActive = async (active) => {
+      order.push(`a_active_${active}`);
+    };
+    link.b.setTransferOrUpgradeActive = async (active) => {
+      order.push(`b_active_${active}`);
+    };
+    link.b.startDirectWifiGroup = async () => {
+      order.push('b_start_group');
+      return {
+        networkName: 'DIRECT-LS-TEST',
+        passphrase: 'SECRET',
+        groupOwnerIp: '192.168.49.1',
+        band: '5GHz',
+        transportLabel: 'Wi-Fi Hotspot',
+        interfaceName: 'ap0'
+      };
+    };
+    link.b.removeDirectWifiGroup = async () => {
+      order.push('b_remove_group');
+    };
+    link.a.connectDirectWifi = async () => {
+      order.push('a_connect_direct_wifi');
+      return { connected: true, interfaceName: 'wlan0' };
+    };
+    link.a.releaseDirectWifi = async () => {
+      order.push('a_release_direct_wifi');
+    };
+
+    const eventsA = new EngineEventEmitter();
+    const eventsB = new EngineEventEmitter();
+    const trustA = new TrustStore(new InMemoryTrustPersistence());
+    const trustB = new TrustStore(new InMemoryTrustPersistence());
+    const pairingA = new PairingEngine(trustA, { autoAcceptAll: true });
+    const pairingB = new PairingEngine(trustB, { autoAcceptAll: true });
+    const registered = [];
+
+    const ctrlA = new NearbyController({
+      events: eventsA,
+      pairing: pairingA,
+      trustStore: trustA,
+      selfDevice: new DeviceInfo({ deviceId: 'phone-A', displayName: 'A', platform: 'android' }),
+      transport: link.a,
+      onDirectWifiUpgradeSend: async (directPeer, files, token) => {
+        order.push('direct_wifi_send');
+        expect(directPeer.address).toBe('192.168.49.1');
+        expect(token.length).toBeGreaterThanOrEqual(16);
+      }
+    });
+    const ctrlB = new NearbyController({
+      events: eventsB,
+      pairing: pairingB,
+      trustStore: trustB,
+      selfDevice: new DeviceInfo({ deviceId: 'phone-B', displayName: 'B', platform: 'android', port: 53318 }),
+      transport: link.b,
+      onRegisterUpgradeToken: (token, devId, ttl) => registered.push({ token, devId, ttl }),
+      tokenGenerator: async () => '0123456789abcdef0123456789abcdef'
+    });
+
+    try {
+      await ctrlA.checkSupport();
+      await ctrlB.checkSupport();
+      await ctrlA.startDiscovery();
+      await ctrlB.startDiscovery();
+      await waitFor(() => ctrlA.hasEndpoint('EP-B') && ctrlB.hasEndpoint('EP-A'));
+
+      await ctrlA.send(
+        { deviceId: 'phone-B', endpointId: 'EP-B', transport: 'nearby' },
+        [{ name: 'movie.mp4', size: 3 * 1024 * 1024, path: srcFile }]
+      );
+
+      expect(order.indexOf('a_active_true')).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf('b_active_true')).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf('nearby_disconnect')).toBeLessThan(order.indexOf('a_connect_direct_wifi'));
+      expect(order.indexOf('a_connect_direct_wifi')).toBeLessThan(order.indexOf('direct_wifi_send'));
+      expect(order.includes('a_active_false')).toBe(true);
+      expect(registered[0]).toEqual({ token: '0123456789abcdef0123456789abcdef', devId: 'phone-A', ttl: 180000 });
+    } finally {
+      await ctrlA.stop();
+      await ctrlB.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('large file (>2MB) throws DirectWifiUpgradeFailedError instead of falling back to BT, with 1 transient retry', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-upgrade-fail-'));
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const srcDir = path.join(root, 'src');
+    [dirA, dirB, srcDir].forEach((d) => fs.mkdirSync(d));
+    const srcFile = path.join(srcDir, 'large.bin');
+    fs.writeFileSync(srcFile, crypto.randomBytes(3 * 1024 * 1024));
+
+    const link = createLoopbackLink(dirA, dirB);
+    link.a.supportsDirectWifiUpgrade = true;
+    link.b.supportsDirectWifiUpgrade = true;
+    link.a.supportsBandwidthUpgrade = false;
+    link.b.supportsBandwidthUpgrade = false;
+    let groupAttempts = 0;
+    link.b.startDirectWifiGroup = async () => {
+      groupAttempts += 1;
+      throw new Error('ERR_HOTSPOT_NO_IP');
+    };
+    link.a.connectDirectWifi = async () => ({ connected: true });
+
+    const eventsA = new EngineEventEmitter();
+    const failedEvents = [];
+    eventsA.on(DIRECT_WIFI_UPGRADE_FAILED_EVENT, (e) => failedEvents.push(e));
+    const ctrlA = new NearbyController({
+      events: eventsA,
+      pairing: new PairingEngine(new TrustStore(new InMemoryTrustPersistence()), { autoAcceptAll: true }),
+      trustStore: new TrustStore(new InMemoryTrustPersistence()),
+      selfDevice: new DeviceInfo({ deviceId: 'phone-A', displayName: 'A', platform: 'android' }),
+      transport: link.a,
+      onDirectWifiUpgradeSend: async () => {}
+    });
+    const ctrlB = new NearbyController({
+      events: new EngineEventEmitter(),
+      pairing: new PairingEngine(new TrustStore(new InMemoryTrustPersistence()), { autoAcceptAll: true }),
+      trustStore: new TrustStore(new InMemoryTrustPersistence()),
+      selfDevice: new DeviceInfo({ deviceId: 'phone-B', displayName: 'B', platform: 'android' }),
+      transport: link.b
+    });
+
+    try {
+      await ctrlA.checkSupport();
+      await ctrlB.checkSupport();
+      await ctrlA.startDiscovery();
+      await ctrlB.startDiscovery();
+      await waitFor(() => ctrlA.hasEndpoint('EP-B') && ctrlB.hasEndpoint('EP-A'));
+
+      await expect(
+        ctrlA.send(
+          { deviceId: 'phone-B', endpointId: 'EP-B', transport: 'nearby' },
+          [{ name: 'large.bin', size: 3 * 1024 * 1024, path: srcFile }]
+        )
+      ).rejects.toBeInstanceOf(DirectWifiUpgradeFailedError);
+
+      expect(groupAttempts).toBe(2); // Initial attempt + 1 automatic transient retry
+      expect(failedEvents).toHaveLength(1);
+      expect(failedEvents[0].canRetryWifi).toBe(true);
+      expect(link.a.calls).not.toContain('sendPreparedFile');
+    } finally {
+      await ctrlA.stop();
+      await ctrlB.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('small file (<=2MB) auto-falls back to Bluetooth with clear telemetry label when Wi-Fi upgrade fails', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-upgrade-small-'));
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const srcDir = path.join(root, 'src');
+    [dirA, dirB, srcDir].forEach((d) => fs.mkdirSync(d));
+    const srcFile = path.join(srcDir, 'photo.jpg');
+    fs.writeFileSync(srcFile, crypto.randomBytes(512 * 1024));
+
+    const link = createLoopbackLink(dirA, dirB);
+    link.a.supportsDirectWifiUpgrade = true;
+    link.b.supportsDirectWifiUpgrade = true;
+    link.a.supportsBandwidthUpgrade = false;
+    link.b.supportsBandwidthUpgrade = false;
+    link.b.startDirectWifiGroup = async () => {
+      throw new Error('hotspot_disabled');
+    };
+    link.a.connectDirectWifi = async () => ({ connected: true });
+
+    const telemetry = [];
+    const ctrlA = new NearbyController({
+      events: new EngineEventEmitter(),
+      pairing: new PairingEngine(new TrustStore(new InMemoryTrustPersistence()), { autoAcceptAll: true }),
+      trustStore: new TrustStore(new InMemoryTrustPersistence()),
+      selfDevice: new DeviceInfo({ deviceId: 'phone-A', displayName: 'A', platform: 'android' }),
+      transport: link.a,
+      onDirectWifiUpgradeSend: async () => {},
+      onTelemetry: (patch) => telemetry.push(patch)
+    });
+    const ctrlB = new NearbyController({
+      events: new EngineEventEmitter(),
+      pairing: new PairingEngine(new TrustStore(new InMemoryTrustPersistence()), { autoAcceptAll: true }),
+      trustStore: new TrustStore(new InMemoryTrustPersistence()),
+      selfDevice: new DeviceInfo({ deviceId: 'phone-B', displayName: 'B', platform: 'android' }),
+      transport: link.b
+    });
+
+    try {
+      await ctrlA.checkSupport();
+      await ctrlB.checkSupport();
+      await ctrlA.startDiscovery();
+      await ctrlB.startDiscovery();
+      await waitFor(() => ctrlA.hasEndpoint('EP-B') && ctrlB.hasEndpoint('EP-A'));
+
+      await ctrlA.send(
+        { deviceId: 'phone-B', endpointId: 'EP-B', transport: 'nearby' },
+        [{ name: 'photo.jpg', size: 512 * 1024, path: srcFile }]
+      );
+
+      expect(visibleFiles(dirB)).toEqual(['photo.jpg']);
+      expect(telemetry.some((t) => t.transportLabel === 'Nearby Bluetooth (Small File)')).toBe(true);
+    } finally {
+      await ctrlA.stop();
+      await ctrlB.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

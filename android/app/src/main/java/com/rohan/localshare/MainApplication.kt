@@ -13,6 +13,8 @@ import com.facebook.react.defaults.DefaultReactNativeHost
 import com.facebook.soloader.SoLoader
 import expo.modules.ApplicationLifecycleDispatcher
 import expo.modules.ReactNativeHostWrapper
+import com.rohan.localshare.service.NotificationHelper
+import com.rohan.localshare.service.TransferForegroundService
 
 class MainApplication : Application(), ReactApplication {
 
@@ -42,6 +44,10 @@ class MainApplication : Application(), ReactApplication {
             load()
         }
         ApplicationLifecycleDispatcher.onApplicationCreate(this)
+        // Clear any orphaned ongoing transfer / request notifications left after a crash or OS kill.
+        if (!TransferForegroundService.isServiceRunning) {
+            NotificationHelper.cancelAllOrphaned(this, "cold_start_cleanup")
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

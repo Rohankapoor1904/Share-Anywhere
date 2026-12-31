@@ -112,12 +112,12 @@ function MainTabNavigator() {
   );
 }
 
-export default function AppNavigator() {
+export default function AppNavigator({ initialRoute = 'Main' }) {
   const { theme } = useTheme();
 
   return (
     <Stack.Navigator
-      initialRouteName="Main"
+      initialRouteName={initialRoute}
       screenOptions={{
         headerShown: false,
         contentStyle: { backgroundColor: theme.colors.background }

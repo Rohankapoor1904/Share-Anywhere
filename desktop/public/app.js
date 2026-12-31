@@ -269,6 +269,12 @@
       loadClipboardHistory();
     } else if (viewName === 'settings') {
       loadPairedDevices();
+    } else if (viewName === 'share') {
+      if (!selectedPeer && connectedLivePeer) {
+        selectPeer(connectedLivePeer);
+      } else {
+        renderRecipientChips();
+      }
     }
   }
 
@@ -1126,11 +1132,23 @@
           liveBadge.classList.toggle('is-off', !data.clipboardSync);
         }
 
+        if (!selectedPeer && connectedLivePeer) {
+          selectPeer(connectedLivePeer);
+        } else {
+          renderRecipientChips();
+        }
+
         if (currentView === 'pair') {
           switchView('files');
         }
       } else {
+        const previousLive = connectedLivePeer;
         connectedLivePeer = null;
+        if (selectedPeer && previousLive && selectedPeer.deviceId === previousLive.deviceId && !peers.some((p) => p.deviceId === selectedPeer.deviceId)) {
+          selectPeer(null);
+        } else {
+          renderRecipientChips();
+        }
         const treeConnected = document.getElementById('op-device-tree-connected');
         if (treeConnected) treeConnected.style.display = 'none';
         const unconnPrompt = document.getElementById('op-unconnected-prompt');
@@ -1146,17 +1164,23 @@
 
   async function connectToPeerLive(peer) {
     try {
+      const name = (peer && (peer.displayName || peer.address)) || 'device';
+      showToast(`Connecting to ${name}… Approve on phone if prompted`, 'info');
       const res = await fetch('/api/live/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ peer })
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         await updateLiveStatus();
         switchView('files');
+      } else {
+        showToast(data.error || `Couldn't connect to ${name}`, 'error');
       }
     } catch (err) {
       console.error('Live connect failed', err);
+      showToast(`Couldn't connect: ${err.message}`, 'error');
     }
   }
 
@@ -1806,6 +1830,20 @@
   // SHARE HUB (MANUAL STAGING)
   // ========================================================
 
+  function getAvailableRecipients() {
+    const combined = Array.isArray(peers) ? [...peers] : [];
+    if (connectedLivePeer) {
+      const exists = combined.some((p) =>
+        (connectedLivePeer.deviceId && p.deviceId === connectedLivePeer.deviceId) ||
+        (connectedLivePeer.address && p.address === connectedLivePeer.address)
+      );
+      if (!exists) {
+        combined.unshift(connectedLivePeer);
+      }
+    }
+    return combined;
+  }
+
   function selectPeer(peer) {
     selectedPeer = peer || null;
     const box = document.getElementById('selected-peer-box');
@@ -1813,10 +1851,15 @@
       if (!selectedPeer) {
         box.innerHTML = '<p style="font-size: 12.5px; color: var(--text-muted);">Select a device below to start sending files.</p>';
       } else {
+        const isLive = Boolean(
+          connectedLivePeer &&
+          ((selectedPeer.deviceId && connectedLivePeer.deviceId === selectedPeer.deviceId) ||
+            (selectedPeer.address && connectedLivePeer.address === selectedPeer.address))
+        );
         box.innerHTML = `
           <div style="display: flex; justify-content: space-between; align-items: center;">
             <div>
-              <strong style="font-size: 14px;">${getPlatformIcon(selectedPeer.platform)} ${escapeHtml(selectedPeer.displayName)}</strong>
+              <strong style="font-size: 14px;">${getPlatformIcon(selectedPeer.platform)} ${escapeHtml(selectedPeer.displayName)}${isLive ? ' <span style="color: var(--success, #22c55e); font-size: 11px; font-weight: 600;">• Connected</span>' : ''}</strong>
               <p style="font-size: 11.5px; color: var(--text-muted);">${escapeHtml(selectedPeer.address)}:${escapeHtml(String(selectedPeer.port || 53318))}</p>
             </div>
             <button class="op-btn-secondary op-btn-sm" id="btn-change-peer">Change</button>
@@ -1826,25 +1869,44 @@
         if (btnChange) btnChange.addEventListener('click', () => selectPeer(null));
       }
     }
+    renderRecipientChips();
     updateSendButtonState();
   }
 
   function renderRecipientChips() {
     const list = document.getElementById('recipient-chips');
     if (!list) return;
-    if (peers.length === 0) {
+    const recipients = getAvailableRecipients();
+    if (recipients.length === 0) {
       list.innerHTML = '<p style="font-size: 12.5px; color: var(--text-muted);">No devices found yet. Open LocalShare on your phone.</p>';
       return;
     }
-    list.innerHTML = peers.map((p) => `
-      <button class="op-btn-secondary op-btn-sm recipient-chip" data-device-id="${escapeHtml(p.deviceId)}">
-        ${getPlatformIcon(p.platform)} <span>${escapeHtml(p.displayName)}</span>
-      </button>
-    `).join('');
+    list.innerHTML = recipients.map((p) => {
+      const isSelected = Boolean(
+        selectedPeer &&
+        ((p.deviceId && selectedPeer.deviceId === p.deviceId) ||
+          (p.address && selectedPeer.address === p.address))
+      );
+      const isLive = Boolean(
+        connectedLivePeer &&
+        ((p.deviceId && connectedLivePeer.deviceId === p.deviceId) ||
+          (p.address && connectedLivePeer.address === p.address))
+      );
+      const label = escapeHtml(p.displayName || p.address || 'Device');
+      return `
+        <button class="${isSelected ? 'op-btn-primary' : 'op-btn-secondary'} op-btn-sm recipient-chip" data-device-id="${escapeHtml(p.deviceId || '')}" data-address="${escapeHtml(p.address || '')}">
+          ${getPlatformIcon(p.platform)} <span>${label}${isLive ? ' • Connected' : ''}</span>
+        </button>
+      `;
+    }).join('');
 
     list.querySelectorAll('.recipient-chip').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const p = peers.find((peer) => peer.deviceId === btn.dataset.deviceId);
+        const listNow = getAvailableRecipients();
+        const p = listNow.find((peer) =>
+          (btn.dataset.deviceId && peer.deviceId === btn.dataset.deviceId) ||
+          (btn.dataset.address && peer.address === btn.dataset.address)
+        );
         if (p) selectPeer(p);
       });
     });

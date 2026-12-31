@@ -9,6 +9,7 @@ import com.rohan.localshare.crypto.EphemeralCertModule
 import com.rohan.localshare.crypto.HashingModule
 import com.rohan.localshare.discovery.BleDiscoveryModule
 import com.rohan.localshare.discovery.NsdDiscoveryModule
+import com.rohan.localshare.discovery.WifiDirectModule
 import com.rohan.localshare.nearby.NearbyModule
 import com.rohan.localshare.service.TransferForegroundServiceModule
 import com.rohan.localshare.storage.StorageModule
@@ -29,6 +30,7 @@ class LocalSharePackage : ReactPackage {
             PinModule(reactContext),
             NsdDiscoveryModule(reactContext),
             BleDiscoveryModule(reactContext),
+            WifiDirectModule(reactContext),
             TransferServerModule(reactContext, certModule),
             TransferClientModule(reactContext),
             TransferForegroundServiceModule(reactContext),

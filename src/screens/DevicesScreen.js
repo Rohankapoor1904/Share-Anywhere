@@ -418,7 +418,7 @@ export default function DevicesScreen({ navigation }) {
    * Connect and tell the user, in plain words, when it fails.
    * @param {object} peer
    */
-  const connectSafely = async (peer) => {
+  const connectSafely = useCallback(async (peer) => {
     const name = peer.displayName || peer.address || 'the device';
     try {
       await connectToPeer(peer);
@@ -432,7 +432,7 @@ export default function DevicesScreen({ navigation }) {
       else if (/abort|timeout/i.test(message)) text = `${name} did not respond in time. Try again.`;
       if (showToast) showToast(text);
     }
-  };
+  }, [connectToPeer, showToast]);
 
   const closeScanner = () => {
     setScannerModalVisible(false);
@@ -550,13 +550,37 @@ export default function DevicesScreen({ navigation }) {
     }
   };
 
-  const handleSelectPeer = (peer) => {
+  const handleSelectPeer = useCallback((peer) => {
     navigation.navigate('ShareHub', { targetPeer: peer });
-  };
+  }, [navigation]);
 
-  const handleBrowsePeer = (peer) => {
+  const handleBrowsePeer = useCallback((peer) => {
     navigation.navigate('Files', { targetPeer: peer });
-  };
+  }, [navigation]);
+
+  const peerKeyExtractor = useCallback((item) => item.deviceId, []);
+
+  const renderPeerItem = useCallback(({ item, index }) => (
+    <PeerCard
+      position={
+        filteredPeers.length === 1 ? 'single'
+          : index === 0 ? 'first'
+            : index === filteredPeers.length - 1 ? 'last' : 'middle'
+      }
+      peer={item}
+      isTrusted={item.isTrusted}
+      isLiveConnected={Boolean(connectedPeer && connectedPeer.deviceId === item.deviceId)}
+      onPress={() => handleSelectPeer(item)}
+      onBrowseFiles={() => handleBrowsePeer(item)}
+      onConnect={() => {
+        if (connectedPeer && connectedPeer.deviceId === item.deviceId) {
+          disconnectLive();
+        } else {
+          connectSafely(item);
+        }
+      }}
+    />
+  ), [filteredPeers.length, connectedPeer, handleSelectPeer, handleBrowsePeer, disconnectLive, connectSafely]);
 
   const isConnected = Boolean(isLiveConnected && connectedPeer);
   const telemetryLine = connectedPeerTelemetry && connectedPeerTelemetry.storage
@@ -721,7 +745,7 @@ export default function DevicesScreen({ navigation }) {
           {nearbyCount > 0 ? (
             <Text style={[styles.sectionCount, { color: theme.colors.textMuted }]}>{nearbyCount}</Text>
           ) : null}
-          {isDiscovering ? (
+          {isDiscovering && !isConnected ? (
             <ActivityIndicator size="small" color={theme.colors.textMuted} style={styles.sectionSpinner} />
           ) : null}
         </View>
@@ -799,30 +823,14 @@ export default function DevicesScreen({ navigation }) {
         style={styles.list}
         contentContainerStyle={[styles.listContent, { paddingTop: insets.top + 12 }]}
         data={viewMode === 'radar' ? [] : filteredPeers}
-        keyExtractor={(item) => item.deviceId}
+        keyExtractor={peerKeyExtractor}
         keyboardShouldPersistTaps="handled"
+        removeClippedSubviews
+        initialNumToRender={12}
+        maxToRenderPerBatch={10}
+        windowSize={7}
         ListHeaderComponent={header}
-        renderItem={({ item, index }) => (
-          <PeerCard
-            position={
-              filteredPeers.length === 1 ? 'single'
-                : index === 0 ? 'first'
-                  : index === filteredPeers.length - 1 ? 'last' : 'middle'
-            }
-            peer={item}
-            isTrusted={item.isTrusted}
-            isLiveConnected={Boolean(connectedPeer && connectedPeer.deviceId === item.deviceId)}
-            onPress={() => handleSelectPeer(item)}
-            onBrowseFiles={() => handleBrowsePeer(item)}
-            onConnect={() => {
-              if (connectedPeer && connectedPeer.deviceId === item.deviceId) {
-                disconnectLive();
-              } else {
-                connectSafely(item);
-              }
-            }}
-          />
-        )}
+        renderItem={renderPeerItem}
         ListEmptyComponent={
           viewMode === 'radar' ? null : searchQuery ? (
             <Text style={[styles.inlineEmpty, { color: theme.colors.textMuted }]}>

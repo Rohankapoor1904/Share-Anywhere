@@ -7,15 +7,18 @@ import {
   TouchableOpacity,
   StyleSheet,
   SafeAreaView,
-  ScrollView
+  ScrollView,
+  AppState,
+  Platform
 } from 'react-native';
 import { useLocalShare } from '../engine/providers';
+import { NativeBridge } from '../native/NativeBridge';
 import Icon from '../components/Icon';
 import { useTheme } from '../theme';
 import GlassCard from '../components/GlassCard';
 import AmbientBackground from '../components/AmbientBackground';
 
-export default function SettingsScreen() {
+export default function SettingsScreen({ navigation }) {
   const {
     settings,
     updateSettings,
@@ -26,12 +29,53 @@ export default function SettingsScreen() {
     liveClipboardEnabled,
     toggleLiveClipboard,
     nearbyState,
-    setNearbyEnabled
+    setNearbyEnabled,
+    telemetryHudEnabled,
+    toggleTelemetryHud,
+    dynamicIslandMode,
+    liveUpdateDiagnostics,
+    setDynamicIslandMode,
+    openLiveUpdatesSettings,
+    requestOverlayPermission,
+    refreshNetworkDiagnostics
   } = useLocalShare();
   const { theme, themeId, setThemeId, availableThemes } = useTheme();
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [deviceNameInput, setDeviceNameInput] = useState(selfDevice.displayName || '');
   const [savingName, setSavingName] = useState(false);
+  const [bgStatus, setBgStatus] = useState({
+    companionEnabled: true,
+    batteryUnrestricted: Platform.OS !== 'android',
+    allFiles: Platform.OS !== 'android'
+  });
+
+  const refreshBgStatus = async () => {
+    if (!NativeBridge.isAvailable()) return;
+    const [companionEnabled, batteryUnrestricted, allFiles] = await Promise.all([
+      NativeBridge.isCompanionModeEnabled().catch(() => true),
+      NativeBridge.isIgnoringBatteryOptimizations().catch(() => false),
+      NativeBridge.hasAllFilesAccess().catch(() => false)
+    ]);
+    setBgStatus({
+      companionEnabled: Boolean(companionEnabled),
+      batteryUnrestricted: Boolean(batteryUnrestricted),
+      allFiles: Boolean(allFiles)
+    });
+  };
+
+  useEffect(() => {
+    refreshBgStatus();
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') refreshBgStatus();
+    });
+    return () => { sub.remove(); };
+  }, []);
+
+  const handleToggleCompanion = async (val) => {
+    setBgStatus((prev) => ({ ...prev, companionEnabled: val }));
+    await NativeBridge.setCompanionModeEnabled(val);
+    refreshBgStatus();
+  };
 
   useEffect(() => {
     setDeviceNameInput(selfDevice.displayName || '');
@@ -234,6 +278,106 @@ export default function SettingsScreen() {
             </View>
           </GlassCard>
 
+          {/* Dynamic Island & Live Alerts Card */}
+          <GlassCard style={styles.card}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.primary }]}>Dynamic Island & Live Alerts</Text>
+            <Text style={[styles.sectionSubtitle, { color: theme.colors.textSecondary }]}>
+              Show live transfer progress around the camera punch-hole using Android 16 Live Updates or the universal overlay capsule.
+            </Text>
+
+            <View style={styles.modeRow}>
+              {[
+                { id: 'auto', label: 'Auto' },
+                { id: 'always_overlay', label: 'Always Overlay' },
+                { id: 'off', label: 'Off' }
+              ].map((opt) => {
+                const active = dynamicIslandMode === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    testID={`island-mode-${opt.id}`}
+                    style={[
+                      styles.modePill,
+                      {
+                        backgroundColor: active ? theme.colors.primary : theme.colors.surface,
+                        borderColor: active ? theme.colors.primary : theme.colors.border
+                      }
+                    ]}
+                    onPress={() => { setDynamicIslandMode(opt.id); }}
+                    activeOpacity={0.75}
+                  >
+                    <Text
+                      style={[
+                        styles.modePillText,
+                        { color: active ? (theme.mode === 'light' ? '#ffffff' : '#000000') : theme.colors.textSecondary }
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>OS Live Updates / Live Alerts</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  {liveUpdateDiagnostics && liveUpdateDiagnostics.canPostPromotedNotifications
+                    ? 'Promoted ongoing notifications allowed by OS.'
+                    : 'Open system settings to allow Live Updates / Live Alerts.'}
+                </Text>
+              </View>
+              <TouchableOpacity
+                testID="open-live-updates-settings"
+                style={[styles.pillBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.surface }]}
+                onPress={() => { openLiveUpdatesSettings(); }}
+              >
+                <Text style={[styles.pillBtnText, { color: theme.colors.primary }]}>Open</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Dynamic Island Overlay</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  {liveUpdateDiagnostics && liveUpdateDiagnostics.canDrawOverlays
+                    ? 'Overlay permission granted — works on Android 8–16.'
+                    : 'Grant display-over-apps permission for punch-hole capsule.'}
+                </Text>
+              </View>
+              <TouchableOpacity
+                testID="request-overlay-permission"
+                style={[
+                  styles.pillBtn,
+                  {
+                    borderColor: liveUpdateDiagnostics && liveUpdateDiagnostics.canDrawOverlays
+                      ? theme.colors.success
+                      : theme.colors.borderHighlight,
+                    backgroundColor: theme.colors.surface
+                  }
+                ]}
+                onPress={() => {
+                  requestOverlayPermission();
+                  setTimeout(() => { refreshNetworkDiagnostics(); }, 1000);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.pillBtnText,
+                    {
+                      color: liveUpdateDiagnostics && liveUpdateDiagnostics.canDrawOverlays
+                        ? theme.colors.success
+                        : theme.colors.primary
+                    }
+                  ]}
+                >
+                  {liveUpdateDiagnostics && liveUpdateDiagnostics.canDrawOverlays ? 'Granted' : 'Enable'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </GlassCard>
+
           {/* Pairing & Security Card */}
           <GlassCard style={styles.card}>
             <Text style={[styles.sectionTitle, { color: theme.colors.primary }]}>Security & Pairing</Text>
@@ -270,7 +414,108 @@ export default function SettingsScreen() {
           </GlassCard>
 
 
+          {/* Background Reliability Card */}
+          <GlassCard style={styles.card}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.primary }]}>Background Reliability</Text>
+            <Text style={[styles.sectionSubtitle, { color: theme.colors.textSecondary }]}>
+              Keep remote files, Live Link, and clipboard sync working when switching apps or locking the screen.
+            </Text>
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Always-On Background Companion</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  Uses a quiet connectedDevice notification with Send Clipboard &amp; Stop actions (no idle CPU WakeLock).
+                </Text>
+              </View>
+              <Switch
+                testID="settings-companion-toggle"
+                value={bgStatus.companionEnabled}
+                onValueChange={handleToggleCompanion}
+                trackColor={{ false: theme.colors.border, true: theme.colors.primary }}
+                thumbColor={bgStatus.companionEnabled ? '#ffffff' : theme.colors.textMuted}
+              />
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Battery Optimization</Text>
+                <Text style={[styles.settingDesc, { color: bgStatus.batteryUnrestricted ? theme.colors.success : theme.colors.warning }]}>
+                  {bgStatus.batteryUnrestricted ? 'Unrestricted — won’t kill background server' : 'Restricted — tap to fix so transfers don’t freeze'}
+                </Text>
+              </View>
+              <TouchableOpacity
+                testID="settings-battery-btn"
+                style={[styles.pillBtn, { borderColor: bgStatus.batteryUnrestricted ? theme.colors.success : theme.colors.warning, backgroundColor: theme.colors.surface }]}
+                onPress={() => { NativeBridge.requestIgnoreBatteryOptimizations(); }}
+              >
+                <Text style={[styles.pillBtnText, { color: bgStatus.batteryUnrestricted ? theme.colors.success : theme.colors.warning }]}>
+                  {bgStatus.batteryUnrestricted ? 'OK' : 'Fix'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>All Files Access (Remote Explorer)</Text>
+                <Text style={[styles.settingDesc, { color: bgStatus.allFiles ? theme.colors.success : theme.colors.warning }]}>
+                  {bgStatus.allFiles ? 'Granted — PC can browse phone storage' : 'Not granted — tap to allow PC file access'}
+                </Text>
+              </View>
+              <TouchableOpacity
+                testID="settings-allfiles-btn"
+                style={[styles.pillBtn, { borderColor: bgStatus.allFiles ? theme.colors.success : theme.colors.borderHighlight, backgroundColor: theme.colors.surface }]}
+                onPress={() => { NativeBridge.requestAllFilesAccess(); }}
+              >
+                <Text style={[styles.pillBtnText, { color: bgStatus.allFiles ? theme.colors.success : theme.colors.primary }]}>
+                  {bgStatus.allFiles ? 'Granted' : 'Enable'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Instant Clipboard Triggers (Play Protect Safe)</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  Use the Send Clipboard notification button, Quick Settings tile, Share/Text menu, or long-press the Dynamic Bar. Passwords/OTPs are always blocked.
+                </Text>
+              </View>
+            </View>
+
+            <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>OEM Autostart / Background Lock</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  Opens Xiaomi, Samsung, OnePlus, Oppo, or Vivo autostart settings if available.
+                </Text>
+              </View>
+              <TouchableOpacity
+                testID="settings-oem-autostart-btn"
+                style={[styles.pillBtn, { borderColor: theme.colors.borderHighlight, backgroundColor: theme.colors.surface }]}
+                onPress={() => { NativeBridge.openOemAutostartSettings(); }}
+              >
+                <Text style={[styles.pillBtnText, { color: theme.colors.primary }]}>Open</Text>
+              </TouchableOpacity>
+            </View>
+          </GlassCard>
+
           {/* Collapsible Advanced Diagnostics Card */}
+          <GlassCard style={styles.card}>
+            <TouchableOpacity
+              style={[styles.settingRow, { paddingVertical: 8, marginBottom: 4 }]}
+              onPress={() => navigation.navigate('Permissions')}
+              activeOpacity={0.7}
+            >
+              <View style={styles.settingTextContainer}>
+                <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Permissions & First-Time Setup</Text>
+                <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                  Review Live Alerts, Dynamic Bar overlay, background battery, and file access.
+                </Text>
+              </View>
+              <Icon name="chevron-right" size={15} color={theme.colors.primary} strokeWidth={2.4} />
+            </TouchableOpacity>
+          </GlassCard>
+
           <GlassCard style={styles.card}>
             <TouchableOpacity
               style={styles.diagnosticsHeader}
@@ -315,6 +560,21 @@ export default function SettingsScreen() {
                 <View style={styles.infoRow}>
                   <Text style={[styles.infoKey, { color: theme.colors.textSecondary }]}>Engine Version</Text>
                   <Text style={[styles.infoVal, { color: theme.colors.primary }]}>v1.2.84</Text>
+                </View>
+                <View style={[styles.settingRow, styles.borderTop, { borderTopColor: theme.colors.border }]}>
+                  <View style={styles.settingTextContainer}>
+                    <Text style={[styles.settingLabel, { color: theme.colors.text }]}>Diagnostic Telemetry HUD</Text>
+                    <Text style={[styles.settingDesc, { color: theme.colors.textSecondary }]}>
+                      Show discovery method, 5GHz band, PHY speed, bound interface, and retry offsets on the Transfers screen.
+                    </Text>
+                  </View>
+                  <Switch
+                    testID="settings-telemetry-hud-toggle"
+                    value={!!telemetryHudEnabled}
+                    onValueChange={toggleTelemetryHud}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.primary }}
+                    thumbColor={telemetryHudEnabled ? '#ffffff' : theme.colors.textMuted}
+                  />
                 </View>
               </View>
             ) : null}
@@ -480,6 +740,25 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     fontVariant: ['tabular-nums']
+  },
+  modeRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8
+  },
+  modePill: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  modePillText: {
+    fontSize: 12,
+    fontWeight: '700'
   },
   diagnosticsHeader: {
     flexDirection: 'row',

@@ -378,6 +378,7 @@ export class SendController {
       activeTransfer.cancelUrl = `${baseUrl}/v1/cancel`;
       // Receivers that advertise `stream` take each file as one continuous upload.
       const useStream = sessionResp.stream === true;
+      const parallelAllowed = sessionResp.parallelStreams === true;
 
       // 2. Transfer each file
       for (let idx = 0; idx < descriptors.length; idx++) {
@@ -385,7 +386,7 @@ export class SendController {
         const sourceFile = files[idx];
         const sourceUri = sourceFile.path || sourceFile.uri || sourceFile.id || '';
         if (NativeBridge.isAvailable() && sourceUri && typeof NativeBridge.sendFileStream === 'function') {
-          // Native single-stream sender: 4MB buffer, sequential stream read, incremental SHA-256 & auto-commit
+          // Native sender: 4MB/1MB buffers, 4-stream parallel striping (>10 MB), retry/resume on transient drops
           await NativeBridge.sendFileStream(
             baseUrl,
             sessionId,
@@ -397,7 +398,8 @@ export class SendController {
             4 * 1024 * 1024,
             useStream,
             sessionToken,
-            certPin || ''
+            certPin || '',
+            parallelAllowed
           );
         } else {
           await this._uploadFileChunks(
@@ -421,7 +423,9 @@ export class SendController {
       logger.info(`Send session ${sessionId} completed successfully`);
     } catch (err) {
       this.activeTransfers.delete(sessionId);
-      if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
+      // Only send /v1/cancel on explicit user cancellation so partial files survive
+      // transient Wi-Fi Direct / hotspot drops and can resume from last verified offset.
+      if (activeTransfer.cancelUrl && activeTransfer.isCancelled) {
         this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId, activeTransfer.sessionToken);
       }
       if (abortController.signal.aborted) {
@@ -437,19 +441,43 @@ export class SendController {
   }
 
   /**
-   * POST the session request. When [certPin] is set the request goes through the
-   * native pinned-TLS client (the only client that can validate the self-signed
-   * peer certificate); otherwise it uses fetch with the PC pairing headers.
+   * POST the session request. Always routes through NativeBridge.sendSessionRequest()
+   * on Android when available (even for plaintext HTTP) so OkHttp's BoundSocket calls
+   * LocalNetworkBinder.bindSocket() and avoids cellular hijack on Wi-Fi Direct links.
+   * Retries transient connect errors briefly while P2P routing settles.
    * @returns {Promise<object>}
    */
   async _postSessionRequest(baseUrl, sessionReq, peer, certPin, abortController) {
-    if (certPin) {
-      const bodyStr = await NativeBridge.sendSessionRequest(
-        `${baseUrl}/v1/session`,
-        certPin,
-        JSON.stringify(sessionReq.toJSON())
-      );
-      return JSON.parse(bodyStr || '{}');
+    const useNative = NativeBridge.isAvailable() && typeof NativeBridge.sendSessionRequest === 'function';
+    if (certPin || useNative) {
+      const payloadJson = JSON.stringify(sessionReq.toJSON());
+      let lastErr;
+      // Up to 10 retries with exponential backoff (300ms -> 1500ms, ~8s total) to let
+      // OEM ARP/routing tables settle after DHCP completes on Hotspot / Wi-Fi Direct links.
+      const maxAttempts = 10;
+      let delayMs = 300;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (abortController.signal.aborted) {
+          throw new TransferCancelledError(sessionReq.sessionId);
+        }
+        try {
+          const bodyStr = await NativeBridge.sendSessionRequest(
+            `${baseUrl}/v1/session`,
+            certPin || null,
+            payloadJson
+          );
+          return JSON.parse(bodyStr || '{}');
+        } catch (err) {
+          lastErr = err;
+          const isHttpReject = err && typeof err.code === 'string' && err.code.startsWith('ERR_HTTP_');
+          const msg = err && err.message ? String(err.message) : '';
+          const isTransientNetErr = /ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|ConnectException|NoRouteToHost|SocketTimeout|failed to connect|Connection refused|Network is unreachable/i.test(msg);
+          if (isHttpReject || attempt >= maxAttempts - 1 || (msg && !isTransientNetErr && attempt >= 3)) break;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          delayMs = Math.min(1500, Math.round(delayMs * 1.45));
+        }
+      }
+      throw lastErr;
     }
     const handshakeRes = await fetchWithTimeout(`${baseUrl}/v1/session`, {
       method: 'POST',
@@ -663,7 +691,9 @@ export class SendController {
       });
     } catch (err) {
       this.activeTransfers.delete(sessionId);
-      if (activeTransfer.cancelUrl && !activeTransfer.isCancelled) {
+      // Only send /v1/cancel on explicit user cancellation so partial files survive
+      // transient Wi-Fi Direct / hotspot drops and can resume from last verified offset.
+      if (activeTransfer.cancelUrl && activeTransfer.isCancelled) {
         this._notifyRemoteCancel(activeTransfer.cancelUrl, activeTransfer.remoteSessionId, activeTransfer.sessionToken);
       }
       if (abortController.signal.aborted) {
